@@ -74,6 +74,14 @@ var (
 
 var _ bridgev2.LoginProcessCookies = (*CookieLogin)(nil)
 
+// ErrLoginInUse is CommSync's answer when the LinkedIn account is already
+// signed in on another Matrix user.
+var ErrLoginInUse = bridgev2.RespError{
+	ErrCode:    "FI.MAU.LINKEDIN.LOGIN_IN_USE",
+	Err:        "This LinkedIn account is already signed in on another user.",
+	StatusCode: http.StatusConflict,
+}
+
 const cookieLoginBrowserHeaderPrefix = "fi.mau.linkedin.login.header."
 
 var browserHeaderNames = []string{
@@ -187,6 +195,14 @@ func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *br
 	}
 
 	remoteName := fmt.Sprintf("%s %s", profile.MiniProfile.FirstName, profile.MiniProfile.LastName)
+	// CommSync: one LinkedIn account belongs to one Matrix user. A second
+	// sign-in from another user is refused, instead of taking the login away.
+	loginID := networkid.UserLoginID(profile.MiniProfile.EntityURN.ID())
+	if existing, err := lc.Bridge.GetExistingUserLoginByID(ctx, loginID); err != nil {
+		return nil, fmt.Errorf("failed to check for an existing login: %w", err)
+	} else if existing != nil && existing.UserMXID != user.MXID {
+		return nil, ErrLoginInUse
+	}
 	ul, err := user.NewLogin(
 		ctx,
 		&database.UserLogin{
@@ -204,7 +220,7 @@ func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *br
 			},
 		},
 		&bridgev2.NewLoginParams{
-			DeleteOnConflict: true,
+			DeleteOnConflict: false,
 		},
 	)
 	if err != nil {
