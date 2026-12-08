@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
@@ -19,6 +20,9 @@ import (
 var moderatorPL = 50
 
 func (l *LinkedInClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	if id, pending := strings.CutPrefix(string(portal.ID), pendingPrefix); pending {
+		return l.pendingChatInfo(networkid.UserID(id)), nil
+	}
 	// This is not supported. All of the info should already be populated with
 	// the information we get on a per-message basis.
 	zerolog.Ctx(ctx).Warn().Msg("GetChatInfo called")

@@ -215,14 +215,17 @@ func (c *Client) SendMessage(ctx context.Context, conversationURN URN, body Send
 }
 
 func (c *Client) NewChat(ctx context.Context, title string, participants []URN) (*MessageSentResponse, error) {
+	return c.StartChatWithText(ctx, title, participants, "New chat", uuid.NewString())
+}
+
+func (c *Client) StartChatWithText(ctx context.Context, title string, participants []URN, text, transactionID string) (*MessageSentResponse, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
-	transactionID := uuid.NewString()
 	payload := sendMessagePayload{
 		Message: SendMessage{
 			Body: SendMessageBody{
-				Text: "New chat",
+				Text: text,
 			},
 			OriginToken: transactionID,
 		},

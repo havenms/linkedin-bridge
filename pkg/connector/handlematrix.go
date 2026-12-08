@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -220,7 +221,27 @@ func (l *LinkedInClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 	if msg.Portal.MessageRequest {
 		conversationState = linkedingo.ConversationStateAccepted
 	}
-	resp, err := l.client.SendMessage(ctx, conversationURN, matrixfmt.Parse(ctx, l.matrixParser, msg.Content), renderContent, transactionID, conversationState)
+	var resp *linkedingo.MessageSentResponse
+	var err error
+	room := msg.Portal.PortalKey
+	if rawPeer, pending := strings.CutPrefix(string(room.ID), pendingPrefix); pending {
+		peer := networkid.UserID(rawPeer)
+		if room.Receiver != l.userLogin.ID || !l.main.ValidateUserID(peer) || peer == l.userID || msg.Portal.OtherUserID != peer || msg.Content.MsgType != event.MsgText || strings.TrimSpace(msg.Content.Body) == "" {
+			return nil, fmt.Errorf("invalid first direct message")
+		}
+		// The Matrix event keeps the same identifier if the worker retries.
+		transactionID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(string(msg.Event.ID))).String()
+		resp, err = l.client.StartChatWithText(ctx, "", []linkedingo.URN{linkedingo.NewURN(peer).AsFsdProfile()}, msg.Content.Body, transactionID)
+		if err == nil {
+			room.ID = networkid.PortalID(resp.Data.ConversationURN.String())
+			if room.ID == "" {
+				return nil, fmt.Errorf("LinkedIn did not return a conversation ID")
+			}
+			_, _, err = l.main.Bridge.ReIDPortal(ctx, msg.Portal.PortalKey, room)
+		}
+	} else {
+		resp, err = l.client.SendMessage(ctx, conversationURN, matrixfmt.Parse(ctx, l.matrixParser, msg.Content), renderContent, transactionID, conversationState)
+	}
 	if err != nil {
 		return nil, wrapLinkedInError(err)
 	}
@@ -228,7 +249,7 @@ func (l *LinkedInClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 		DB: &database.Message{
 			ID:        resp.Data.MessageID(),
 			MXID:      msg.Event.ID,
-			Room:      msg.Portal.PortalKey,
+			Room:      room,
 			SenderID:  l.userID,
 			Timestamp: resp.Data.DeliveredAt.Time,
 		},

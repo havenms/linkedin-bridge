@@ -53,19 +53,27 @@ func (l *LinkedInClient) ResolveIdentifier(ctx context.Context, identifier strin
 				PortalKey: portal.PortalKey,
 			}
 		} else {
-			chatInfo := &bridgev2.ChatInfo{
-				Type: ptr.Ptr(database.RoomTypeDM),
-				Members: &bridgev2.ChatMemberList{
-					MemberMap: map[networkid.UserID]bridgev2.ChatMember{},
-				},
-			}
-			participants := []networkid.UserID{
-				networkid.UserID(identifier),
-			}
-			var err error
-			chat, err = l.createChat(ctx, chatInfo, participants)
+			convs, err := l.client.GetConversationsByRecipient(ctx, linkedingo.NewURN(id).AsFsdProfile())
 			if err != nil {
-				return nil, wrapLinkedInRespError(fmt.Errorf("failed to create dm chat: %w", err))
+				return nil, err
+			}
+			for _, conv := range convs {
+				info, member := l.conversationToChatInfo(conv)
+				_, target := info.Members.MemberMap[id]
+				if !member || !target || conv.GroupChat || len(info.Members.MemberMap) != 2 {
+					continue
+				}
+				chat = &bridgev2.CreateChatResponse{PortalKey: l.makePortalKey(conv), PortalInfo: &info}
+				break
+			}
+			if chat == nil {
+				if len(convs) != 0 || id == l.userID {
+					return nil, bridgev2.RespError(mautrix.MInvalidParam.WithMessage("The recipient does not identify one direct conversation."))
+				}
+				chat = &bridgev2.CreateChatResponse{
+					PortalKey:  networkid.PortalKey{ID: networkid.PortalID(pendingPrefix + identifier), Receiver: l.userLogin.ID},
+					PortalInfo: l.pendingChatInfo(id),
+				}
 			}
 		}
 	}
@@ -159,4 +167,16 @@ func (l *LinkedInClient) SearchUsers(ctx context.Context, query string) (resp []
 	}
 
 	return resp, nil
+}
+
+const pendingPrefix = "commsync-pending:"
+
+func (l *LinkedInClient) pendingChatInfo(peer networkid.UserID) *bridgev2.ChatInfo {
+	return &bridgev2.ChatInfo{
+		Type: ptr.Ptr(database.RoomTypeDM),
+		Members: &bridgev2.ChatMemberList{IsFull: true, TotalMemberCount: 2, MemberMap: map[networkid.UserID]bridgev2.ChatMember{
+			l.userID: {EventSender: bridgev2.EventSender{Sender: l.userID, SenderLogin: l.userLogin.ID, IsFromMe: true}, Membership: event.MembershipJoin},
+			peer:     {EventSender: bridgev2.EventSender{Sender: peer}, Membership: event.MembershipJoin},
+		}},
+	}
 }

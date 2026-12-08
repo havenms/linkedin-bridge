@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -41,6 +42,9 @@ func (l *LinkedInConnector) Init(bridge *bridgev2.Bridge) {
 }
 
 func (l *LinkedInConnector) Start(ctx context.Context) error {
+	if mx, ok := l.Bridge.Matrix.(*matrix.Connector); ok && mx.Provisioning != nil && mx.Provisioning.Router != nil {
+		mx.Provisioning.Router.HandleFunc("POST /v3/commsync/direct/{identifier}", mx.Provisioning.PostCreateDM)
+	}
 	return l.fixLegacyMigratedTimestamps(ctx)
 }
 

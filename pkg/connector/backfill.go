@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -32,6 +33,9 @@ var (
 )
 
 func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	if strings.HasPrefix(string(fetchParams.Portal.ID), pendingPrefix) {
+		return &bridgev2.FetchMessagesResponse{}, nil
+	}
 	log := zerolog.Ctx(ctx).With().Str("method", "fetch_messages").Logger()
 	ctx = log.WithContext(ctx)
 
