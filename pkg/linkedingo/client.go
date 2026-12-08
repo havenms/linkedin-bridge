@@ -29,30 +29,15 @@ import (
 	"go.mau.fi/util/random"
 )
 
-const BrowserName = "Chrome"
-const ChromeVersion = "141"
-const UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + ChromeVersion + ".0.0.0 Safari/537.36"
-const SecCHUserAgent = `"Chromium";v="` + ChromeVersion + `", "Google Chrome";v="` + ChromeVersion + `", "Not-A.Brand";v="99"`
-const OSName = "Linux"
-const SecCHPlatform = `"` + OSName + `"`
-const SecCHMobile = "?0"
-const SecCHPrefersColorScheme = "light"
+// CommSync: the bridge sets no User-Agent and no client hints. The program on
+// the person's own computer sets them (see linktransport.go).
 const ServiceVersion = "1.13.40953"
 const defaultXLiTrack = `{"clientVersion":"` + ServiceVersion + `","mpVersion":"` + ServiceVersion + `","osName":"web","deviceFormFactor":"DESKTOP","mpName":"voyager-web","displayDensity":2,"displayWidth":2880,"displayHeight":1800}`
 
-var defaultBrowserHeaders = http.Header{
-	"User-Agent":                  {UserAgent},
-	"Sec-Ch-Ua":                   {SecCHUserAgent},
-	"Sec-Ch-Ua-Platform":          {SecCHPlatform},
-	"Sec-Ch-Ua-Mobile":            {SecCHMobile},
-	"Sec-Ch-Prefers-Color-Scheme": {SecCHPrefersColorScheme},
-}
-
 type Client struct {
-	http           *http.Client
-	browserHeaders http.Header
-	jar            *StringCookieJar
-	userEntityURN  URN
+	http          *http.Client
+	jar           *StringCookieJar
+	userEntityURN URN
 
 	realtimeSessionID uuid.UUID
 	realtimeCancelFn  context.CancelFunc
@@ -68,7 +53,9 @@ type Client struct {
 	conversationsSyncToken string
 }
 
-func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, pageInstance, xLiTrack, conversationsSyncToken string, handlers Handlers) *Client {
+// NewClient makes a client for one sign-in. transport carries every request
+// (see NewLinkTransport). A nil transport refuses every request.
+func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, transport http.RoundTripper, pageInstance, xLiTrack, conversationsSyncToken string, handlers Handlers) *Client {
 	log := zerolog.Ctx(ctx)
 	if xLiTrack == "" {
 		log.Warn().Msg("x-li-track is empty, using default")
@@ -98,7 +85,6 @@ func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, pag
 	}
 
 	cli := &Client{
-		browserHeaders:         defaultBrowserHeaders.Clone(),
 		userEntityURN:          userEntityURN,
 		jar:                    jar,
 		pageInstance:           pageInstance,
@@ -108,10 +94,11 @@ func NewClient(ctx context.Context, userEntityURN URN, jar *StringCookieJar, pag
 		handlers:               handlers,
 		conversationsSyncToken: conversationsSyncToken,
 	}
+	if transport == nil {
+		transport = refusingTransport
+	}
 	cli.http = &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-		},
+		Transport:     transport,
 		Jar:           jar,
 		CheckRedirect: cli.checkHTTPRedirect,
 	}
@@ -125,12 +112,6 @@ func (c *Client) IsLoggedIn() bool {
 func (c *Client) onAuthRejected(ctx context.Context, err error) {
 	if c.loggedOut.CompareAndSwap(false, true) {
 		c.handlers.onBadCredentials(ctx, err)
-	}
-}
-
-func (c *Client) SetBrowserHeaders(headers http.Header) {
-	if headers.Get("User-Agent") != "" {
-		c.browserHeaders = headers.Clone()
 	}
 }
 

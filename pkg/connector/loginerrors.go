@@ -62,7 +62,11 @@ func wrapLinkedInLoginError(err error) error {
 	}
 	mapped := ErrLoginUnknown.WithInternalError(err)
 	var respErr *linkedingo.ResponseError
+	linkErr, isLinkErr := linkedingo.AsLinkError(err)
 	switch {
+	case isLinkErr:
+		// CommSync: LinkedIn did not answer, so the cookies are not bad.
+		mapped = linkUnavailable(linkErr)
 	case errors.Is(err, linkedingo.ErrTokenInvalidated):
 		mapped = ErrLoginBadCookies
 	case errors.As(err, &respErr):

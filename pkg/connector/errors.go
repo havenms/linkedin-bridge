@@ -61,6 +61,9 @@ func wrapLinkedInError(err error) error {
 	}
 	statusCode := responseStatusCode(err)
 	var urlErr *url.Error
+	if linkErr, ok := linkedingo.AsLinkError(err); ok {
+		return wrapLinkSendError(err, linkErr)
+	}
 	switch {
 	case errors.Is(err, linkedingo.ErrClientIsNil), errors.Is(err, linkedingo.ErrTokenInvalidated),
 		statusCode == http.StatusUnauthorized:
@@ -117,13 +120,42 @@ func wrapLinkedInError(err error) error {
 	}
 }
 
+// wrapLinkSendError is the send status of a request that the link gateway
+// could not carry. CommSync: it is certain only when the code proves that
+// nothing left. The status is permanent either way: a send that may have
+// left must not go again by itself, and a send that did not leave waits for
+// a person (the bridge never queues it).
+func wrapLinkSendError(err error, linkErr *linkedingo.LinkError) error {
+	if linkErr.MaybeSent() {
+		return bridgev2.WrapErrorInStatus(err).
+			WithMessage(linkSendStatusInterrupted).
+			WithErrorReason(event.MessageStatusNetworkError).
+			WithStatus(event.MessageStatusFail).
+			WithIsCertain(false).
+			WithSendNotice(true)
+	}
+	reason := event.MessageStatusNetworkError
+	if linkErr.Code == linkedingo.LinkErrorDeviceOffline {
+		reason = LinkSendStatusDeviceOffline
+	}
+	return bridgev2.WrapErrorInStatus(err).
+		WithMessage(linkSendStatusUnavailable).
+		WithErrorReason(reason).
+		WithStatus(event.MessageStatusFail).
+		WithIsCertain(true).
+		WithSendNotice(true)
+}
+
 // wrapLinkedInRespError turns an error from a LinkedIn request made during provisioning into an HTTP
 // error, keeping the original error in the chain. Clients retry 429 and 502-504 automatically, which
 // isn't wanted for provisioning requests, so those statuses aren't used.
 func wrapLinkedInRespError(err error) error {
 	var mapped bridgev2.RespError
 	statusCode := responseStatusCode(err)
+	linkErr, isLinkErr := linkedingo.AsLinkError(err)
 	switch {
+	case isLinkErr:
+		mapped = linkUnavailable(linkErr)
 	case errors.Is(err, linkedingo.ErrClientIsNil), errors.Is(err, linkedingo.ErrTokenInvalidated),
 		statusCode == http.StatusUnauthorized:
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Not logged in to LinkedIn"))

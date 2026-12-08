@@ -230,7 +230,9 @@ func TestPasswordLoginSuccessAndSafeLogs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, session)
 	assert.Equal(t, "secret-session-sentinel", session.Cookies.GetCookie("li_at"))
-	assert.NotEmpty(t, session.BrowserHeaders.Get("User-Agent"))
+	// CommSync: the bridge sets no User-Agent. The computer that makes the
+	// request sets it.
+	assert.Empty(t, session.BrowserHeaders.Get("User-Agent"))
 	assert.Equal(t, 2, requests)
 	for _, secret := range []string{"identity-sentinel", "password-sentinel", "secret-session-sentinel", "ajax:test-csrf"} {
 		assert.NotContains(t, logs.String(), secret)

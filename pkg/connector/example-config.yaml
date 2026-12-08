@@ -7,6 +7,13 @@ displayname_template: "{{ with .Organization }}{{ . }}{{ else }}{{ .FirstName }}
 # Log login response payloads at debug level. Any sensitive information will be redacted first.
 log_redacted_login_responses: false
 
+# CommSync Link: the base URL of the private request endpoint of the link
+# gateway, for example http://127.0.0.1:8444. Every LinkedIn request goes
+# through it, and a program on the person's own computer makes the request.
+# The bridge has no other way to reach LinkedIn: when this is empty, every
+# LinkedIn request fails.
+link_gateway_url: ""
+
 sync:
     # Number of most recently active dialogs to check when syncing chats.
     # Set to 0 to remove limit.

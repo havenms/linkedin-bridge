@@ -48,6 +48,8 @@ type UserLoginMetadata struct {
 	BrowserHeaders          http.Header                 `json:"browser_headers,omitempty"`
 	ConversationsSyncToken  string                      `json:"conversations_sync_token,omitempty"`
 	ConversationsSyncedUpTo jsontime.UnixMilli          `json:"conversations_synced_up_to,omitempty"`
+	// CommSync: the link credential of this sign-in (see link.go).
+	LinkLogin string `json:"link_login,omitempty"`
 }
 
 type PortalMetadata struct {

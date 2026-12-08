@@ -61,6 +61,8 @@ func (l *LinkedInConnector) CreateLogin(ctx context.Context, user *bridgev2.User
 type CookieLogin struct {
 	user *bridgev2.User
 	main *LinkedInConnector
+	// linkLogin is the link credential of this sign-in (see link.go).
+	linkLogin string
 }
 
 var (
@@ -170,6 +172,9 @@ func (c *CookieLogin) SubmitCookies(ctx context.Context, cookies map[string]stri
 	if err != nil {
 		return nil, err
 	}
+	if linkLogin := cookies[LinkLoginField]; linkLogin != "" {
+		c.linkLogin = linkLogin
+	}
 
 	pageInstance := cookies[CookieLoginXLIPageInstanceField]
 	xLiTrack := cookies[CookieLoginXLITrackField]
@@ -180,12 +185,27 @@ func (c *CookieLogin) SubmitCookies(ctx context.Context, cookies map[string]stri
 		}
 	}
 
-	return c.main.completeLinkedInLogin(ctx, c.user, jar, pageInstance, xLiTrack, headers)
+	return c.main.completeLinkedInLogin(ctx, c.user, jar, pageInstance, xLiTrack, headers, c.linkLogin)
 }
 
-func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *bridgev2.User, jar *linkedingo.StringCookieJar, pageInstance, xLiTrack string, headers http.Header) (*bridgev2.LoginStep, error) {
-	loginClient := linkedingo.NewClient(ctx, linkedingo.NewURN(""), jar, pageInstance, xLiTrack, "", linkedingo.Handlers{})
-	loginClient.SetBrowserHeaders(headers)
+// newUserLoginMetadata is the metadata of a new login. CommSync: it keeps the
+// link credential, so that the client has it after a restart.
+func newUserLoginMetadata(jar *linkedingo.StringCookieJar, pageInstance, xLiTrack string, headers http.Header, linkLogin string) *UserLoginMetadata {
+	return &UserLoginMetadata{
+		Cookies:         jar,
+		XLIPageInstance: pageInstance,
+		XLITrack:        xLiTrack,
+		BrowserHeaders:  headers,
+		LinkLogin:       linkLogin,
+	}
+}
+
+// completeLinkedInLogin checks the session and saves the login. CommSync: the
+// check goes through the link gateway with linkLogin, and the login keeps
+// linkLogin. The browser headers are a record only: the computer that makes
+// the requests sets its own.
+func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *bridgev2.User, jar *linkedingo.StringCookieJar, pageInstance, xLiTrack string, headers http.Header, linkLogin string) (*bridgev2.LoginStep, error) {
+	loginClient := linkedingo.NewClient(ctx, linkedingo.NewURN(""), jar, lc.linkTransport(linkLogin), pageInstance, xLiTrack, "", linkedingo.Handlers{})
 	profile, err := loginClient.GetCurrentUserProfile(ctx)
 	if err != nil {
 		return nil, wrapLinkedInLoginError(err)
@@ -206,13 +226,8 @@ func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *br
 	ul, err := user.NewLogin(
 		ctx,
 		&database.UserLogin{
-			ID: networkid.UserLoginID(profile.MiniProfile.EntityURN.ID()),
-			Metadata: &UserLoginMetadata{
-				Cookies:         jar,
-				XLIPageInstance: pageInstance,
-				XLITrack:        xLiTrack,
-				BrowserHeaders:  headers,
-			},
+			ID:         networkid.UserLoginID(profile.MiniProfile.EntityURN.ID()),
+			Metadata:   newUserLoginMetadata(jar, pageInstance, xLiTrack, headers, linkLogin),
 			RemoteName: remoteName,
 			RemoteProfile: status.RemoteProfile{
 				Name: remoteName,

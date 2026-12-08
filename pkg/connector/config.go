@@ -23,6 +23,8 @@ import (
 
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
+
+	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
 )
 
 //go:embed example-config.yaml
@@ -32,6 +34,9 @@ type Config struct {
 	DisplaynameTemplate       string             `yaml:"displayname_template"`
 	displaynameTemplate       *template.Template `yaml:"-"`
 	LogRedactedLoginResponses bool               `yaml:"log_redacted_login_responses"`
+	// CommSync: the base URL of the link gateway. Every LinkedIn request
+	// goes through it. Empty means that every LinkedIn request fails.
+	LinkGatewayURL string `yaml:"link_gateway_url"`
 
 	Sync struct {
 		UpdateLimit int `yaml:"update_limit"`
@@ -51,12 +56,16 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 
 func (c *Config) PostProcess() (err error) {
 	c.displaynameTemplate, err = template.New("displayname").Parse(c.DisplaynameTemplate)
+	if err == nil && c.LinkGatewayURL != "" {
+		_, err = linkedingo.ParseLinkGatewayURL(c.LinkGatewayURL)
+	}
 	return
 }
 
 func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "displayname_template")
 	helper.Copy(up.Bool, "log_redacted_login_responses")
+	helper.Copy(up.Str, "link_gateway_url")
 	helper.Copy(up.Int, "sync", "update_limit")
 	helper.Copy(up.Int, "sync", "create_limit")
 }

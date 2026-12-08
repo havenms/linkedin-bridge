@@ -42,6 +42,10 @@ const (
 	realtimeStableUptime = time.Minute
 
 	realtimeHeartbeatRejectionWindow = 5 * time.Minute
+
+	// CommSync: the longest quiet time between two chunks of the stream that
+	// the link gateway allows, in seconds.
+	realtimeLinkIdleTimeout = 600
 )
 
 var errHeartbeatRejected = errors.New("heartbeat rejected")
@@ -223,7 +227,7 @@ func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) 
 		WithCSRF().
 		WithRealtimeConnectHeaders().
 		WithHeader("Accept", contentTypeTextEventStream).
-		DoRaw(streamCtx)
+		DoRaw(withLinkIdleTimeout(streamCtx, realtimeLinkIdleTimeout))
 	if err != nil {
 		return 0, fmt.Errorf("failed to connect: %w", err)
 	}

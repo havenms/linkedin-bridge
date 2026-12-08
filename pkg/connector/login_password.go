@@ -19,7 +19,6 @@ package connector
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -46,9 +45,10 @@ type passwordCheckpoint interface {
 }
 
 type PasswordLogin struct {
-	user       *bridgev2.User
-	main       *LinkedInConnector
-	clientHTTP http.RoundTripper
+	user *bridgev2.User
+	main *LinkedInConnector
+	// linkLogin is the link credential of this sign-in (see link.go).
+	linkLogin  string
 	browser    *CookieLogin
 	checkpoint passwordCheckpoint
 	login      func(context.Context, string, string) (*linkedingo.PasswordLoginSession, error)
@@ -81,10 +81,10 @@ func (p *PasswordLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) 
 }
 
 func (p *PasswordLogin) StartWithParams(ctx context.Context, params bridgev2.LoginStartParams) (*bridgev2.LoginStep, error) {
-	if params.HTTP != nil {
-		p.clientHTTP = params.HTTP
-	}
-	zerolog.Ctx(ctx).Debug().Bool("client_http", p.clientHTTP != nil).Msg("Starting LinkedIn native login")
+	// CommSync: every sign-in request goes through the link gateway. A
+	// client-side transport (client_http) is not used: it would let the
+	// sign-in leave from somewhere else.
+	zerolog.Ctx(ctx).Debug().Bool("client_http_ignored", params.HTTP != nil).Msg("Starting LinkedIn native login")
 	return passwordLoginStep("Enter your LinkedIn email or phone number and password."), nil
 }
 
@@ -148,6 +148,9 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 			return p.fallbackStep("Choose how to continue signing in."), nil
 		}
 	}
+	if linkLogin := input[LinkLoginField]; linkLogin != "" {
+		p.linkLogin = linkLogin
+	}
 	identifier, password := strings.TrimSpace(input["identifier"]), input["password"]
 	if identifier == "" || password == "" {
 		return passwordLoginStep("Enter both your LinkedIn email or phone number and password."), nil
@@ -156,12 +159,10 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 	if login == nil {
 		login = p.newLoginClient().Login
 	}
+	// CommSync: the upstream code tried again here without the client-side
+	// transport when LinkedIn answered with its China site. That second try
+	// left from the server, so it is gone.
 	session, err := login(ctx, identifier, password)
-	if p.clientHTTP != nil && linkedingo.IsPasswordLoginError(err, linkedingo.PasswordLoginRegionLocked) {
-		zerolog.Ctx(ctx).Debug().Msg("LinkedIn redirected the client to its China site, retrying login from the bridge")
-		p.clientHTTP = nil
-		session, err = p.newLoginClient().Login(ctx, identifier, password)
-	}
 	if err != nil {
 		return p.handleLoginError(ctx, err)
 	}
@@ -228,18 +229,22 @@ func (p *PasswordLogin) finishCheckpoint(ctx context.Context, session *linkeding
 }
 
 func (p *PasswordLogin) newLoginClient() *linkedingo.PasswordLoginClient {
-	httpClient := &http.Client{Transport: p.clientHTTP}
-	if p.clientHTTP == nil {
-		httpClient = p.main.Bridge.GetHTTPClientSettings().Compile()
+	client := linkedingo.NewLinkPasswordLoginClient(p.main.linkTransport(p.linkLogin))
+	if p.main != nil {
+		client.LogRedactedLoginResponses = p.main.Config.LogRedactedLoginResponses
 	}
-	client := linkedingo.NewPasswordLoginClient(httpClient)
-	client.LogRedactedLoginResponses = p.main.Config.LogRedactedLoginResponses
 	return client
 }
 
 func (p *PasswordLogin) handleLoginError(ctx context.Context, err error) (*bridgev2.LoginStep, error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
+	}
+	// CommSync: the link gateway could not carry a request. LinkedIn did not
+	// answer, so this is not a rejected sign-in.
+	if linkErr, ok := linkedingo.AsLinkError(err); ok {
+		zerolog.Ctx(ctx).Warn().Str("link_error", linkErr.Code).Msg("LinkedIn native login did not reach LinkedIn")
+		return nil, linkUnavailable(linkErr)
 	}
 	var loginErr *linkedingo.PasswordLoginError
 	if !errors.As(err, &loginErr) {
@@ -296,11 +301,11 @@ func (p *PasswordLogin) complete(ctx context.Context, session *linkedingo.Passwo
 	if session == nil || session.Cookies == nil {
 		return nil, ErrLoginUnknown
 	}
-	return p.main.completeLinkedInLogin(ctx, p.user, session.Cookies, "", "", session.BrowserHeaders)
+	return p.main.completeLinkedInLogin(ctx, p.user, session.Cookies, "", "", session.BrowserHeaders, p.linkLogin)
 }
 
 func (p *PasswordLogin) fallbackStep(instructions string) *bridgev2.LoginStep {
-	p.browser = &CookieLogin{user: p.user, main: p.main}
+	p.browser = &CookieLogin{user: p.user, main: p.main, linkLogin: p.linkLogin}
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeUserInput,
 		StepID:       PasswordLoginFallbackStepID,

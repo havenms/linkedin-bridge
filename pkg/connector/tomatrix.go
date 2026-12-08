@@ -253,15 +253,38 @@ func (l *LinkedInClient) convertExternalMediaToMatrix(ctx context.Context, porta
 		return l.convertToDirectMedia(ctx, portal, content, media.Media.URL, jsontime.UnixMilli{})
 	}
 
+	var downloadErr error
 	content.URL, content.File, err = intent.UploadMediaStream(ctx, portal.MXID, 0, true, func(w io.Writer) (*bridgev2.FileStreamResult, error) {
-		err := l.client.Download(ctx, w, media.Media.URL)
-		return &bridgev2.FileStreamResult{MimeType: content.Info.MimeType}, err
+		downloadErr = l.client.Download(ctx, w, media.Media.URL)
+		return &bridgev2.FileStreamResult{MimeType: content.Info.MimeType}, downloadErr
 	})
+	if linkErr, ok := linkedingo.AsLinkError(downloadErr); ok {
+		// CommSync: the GIF host of an external media can be outside the
+		// hosts that the computer may call, or the computer can be away.
+		// Keep the message with the title of the GIF in place of the image.
+		zerolog.Ctx(ctx).Warn().
+			Str("link_error", linkErr.Code).
+			Msg("CommSync Link did not carry the external media, sending its title")
+		return externalMediaFallback(media), nil
+	}
 
 	return &bridgev2.ConvertedMessagePart{
 		Type:    event.EventMessage,
 		Content: content,
 	}, err
+}
+
+// externalMediaFallback is the part of an external media that could not be
+// downloaded: a text with the title of the media.
+func externalMediaFallback(media *linkedingo.ExternalMedia) *bridgev2.ConvertedMessagePart {
+	body := "GIF"
+	if title := strings.TrimSpace(media.Title); title != "" {
+		body = "GIF: " + title
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type:    event.EventMessage,
+		Content: &event.MessageEventContent{MsgType: event.MsgText, Body: body},
+	}
 }
 
 func (l *LinkedInClient) convertFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, attachment *linkedingo.FileAttachment) (cmp *bridgev2.ConvertedMessagePart, err error) {

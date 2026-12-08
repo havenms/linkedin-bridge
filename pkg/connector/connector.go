@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -44,6 +45,9 @@ func (l *LinkedInConnector) Init(bridge *bridgev2.Bridge) {
 func (l *LinkedInConnector) Start(ctx context.Context) error {
 	if mx, ok := l.Bridge.Matrix.(*matrix.Connector); ok && mx.Provisioning != nil && mx.Provisioning.Router != nil {
 		mx.Provisioning.Router.HandleFunc("POST /v3/commsync/direct/{identifier}", mx.Provisioning.PostCreateDM)
+	}
+	if l.Config.LinkGatewayURL == "" {
+		zerolog.Ctx(ctx).Warn().Msg("network.link_gateway_url is not set, so every LinkedIn request fails")
 	}
 	return l.fixLegacyMigratedTimestamps(ctx)
 }

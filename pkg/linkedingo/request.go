@@ -127,7 +127,7 @@ func (c *Client) newAuthedRequest(method, urlStr string) *authedRequest {
 	if c == nil {
 		return nil
 	}
-	ar := authedRequest{header: c.browserHeaders.Clone(), method: method, client: c}
+	ar := authedRequest{header: http.Header{}, method: method, client: c}
 	ar.url, ar.parseErr = url.Parse(urlStr)
 
 	if ar.parseErr == nil {
@@ -264,6 +264,23 @@ func (a *authedRequest) WithWebpageHeaders() *authedRequest {
 		WithHeader("Upgrade-Insecure-Requests", "1")
 }
 
+// maxLinkRetries is how many times DoRaw tries a safe request again after a
+// link error that proves nothing left.
+const maxLinkRetries = 3
+
+// linkRetryBase is the first wait before such a retry. Each retry waits twice
+// as long: 0.5 s, 1 s, 2 s. Tests make it short.
+var linkRetryBase = 500 * time.Millisecond
+
+// upstreamRetryBase is the first wait before DoRaw tries a GET or a HEAD
+// again after a LinkedIn 502, 503, or 504. Each retry waits twice as long.
+var upstreamRetryBase = 2 * time.Second
+
+// isSafeMethod is true for the methods that never change state on LinkedIn.
+func isSafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
 var reqIDCounter atomic.Int64
 var ErrClientIsNil = errors.New("client is nil")
 var ErrMissingGraphQLData = errors.New("graphql response is missing data")
@@ -294,8 +311,10 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 		Logger()
 	ctx = log.WithContext(ctx)
 
-	retryIn := 2 * time.Second
+	retryIn := upstreamRetryBase
+	linkRetries := 0
 	for retryCount := 0; ; retryCount++ {
+		wait, linkRetry := retryIn, false
 		start := time.Now()
 		resp, err := a.doRawRetry(ctx)
 		dur := time.Since(start)
@@ -311,6 +330,29 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 				Dur("duration", dur).
 				Msg("Failed to send request")
 			return nil, err
+		} else if linkErr, ok := AsLinkError(err); ok {
+			// CommSync: a request that the link gateway could not carry
+			// returns at once, with one exception: a GET or a HEAD that
+			// provably never left, for a cause that can clear, tries again
+			// a few times. A write never tries again here: a retry could
+			// send a message twice (tunnel_lost), or hold it while the
+			// computer is offline. The caller decides when to try again.
+			if linkErr.Retryable() && isSafeMethod(a.method) && linkRetries < maxLinkRetries {
+				wait, linkRetry = linkRetryBase<<linkRetries, true
+				linkRetries++
+				log.Warn().
+					Str("link_error", linkErr.Code).
+					Dur("duration", dur).
+					Dur("retry_in", wait).
+					Msg("CommSync Link did not carry the request, retrying")
+			} else {
+				log.Warn().
+					Str("link_error", linkErr.Code).
+					Bool("maybe_sent", linkErr.MaybeSent()).
+					Dur("duration", dur).
+					Msg("CommSync Link did not carry the request")
+				return nil, err
+			}
 		} else if err != nil {
 			if retryCount >= 5 {
 				log.Err(err).
@@ -323,6 +365,17 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 				Dur("retry_in", retryIn).
 				Msg("Failed to send request, retrying")
 		} else if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+			// CommSync: an answer from LinkedIn means that it got the
+			// request. A 5xx does not prove that a write did nothing, so a
+			// retry could send a message twice. Only a GET or a HEAD tries
+			// again; the caller decides about a write.
+			if !isSafeMethod(a.method) {
+				log.Warn().
+					Dur("duration", dur).
+					Int("status", resp.StatusCode).
+					Msg("HTTP 50x on a request that is not safe to repeat, not retrying")
+				return resp, nil
+			}
 			if retryCount >= 5 {
 				log.Error().
 					Dur("duration", dur).
@@ -348,9 +401,11 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(retryIn):
+		case <-time.After(wait):
 		}
-		retryIn *= 2
+		if !linkRetry {
+			retryIn *= 2
+		}
 	}
 }
 
@@ -369,7 +424,10 @@ func (a *authedRequest) doRawRetry(ctx context.Context) (*http.Response, error) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request: %w", err)
 	}
-	req.Header = a.header
+	// CommSync: a copy, because the cookie jar of the client adds a Cookie
+	// header to the request. With the shared map, every retry sent the
+	// cookies once more.
+	req.Header = a.header.Clone()
 
 	resp, err := a.client.http.Do(req)
 	if err != nil {

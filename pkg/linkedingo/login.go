@@ -53,6 +53,13 @@ type PasswordLoginError struct {
 	Stage      string
 	Status     int
 	checkpoint *PasswordCheckpoint
+	// Cause is the transport error, if any. CommSync: it carries a
+	// *LinkError, so the caller can tell a missing computer from a refusal.
+	Cause error
+}
+
+func (e *PasswordLoginError) Unwrap() error {
+	return e.Cause
 }
 
 func (e *PasswordLoginError) Checkpoint() *PasswordCheckpoint {
@@ -77,22 +84,38 @@ type PasswordLoginClient struct {
 	baseURL string
 }
 
+// NewPasswordLoginClient makes a sign-in client. CommSync: only the transport
+// of client is used, and it must be a LinkTransport. A nil client, or a client
+// with no transport, refuses every request, so the sign-in never reaches
+// LinkedIn directly.
 func NewPasswordLoginClient(client *http.Client) *PasswordLoginClient {
-	if client == nil {
-		client = &http.Client{Transport: http.DefaultTransport}
+	var transport http.RoundTripper
+	if client != nil {
+		transport = client.Transport
 	}
-	cloned := *client
-	cloned.Timeout = 45 * time.Second
+	return NewLinkPasswordLoginClient(transport)
+}
+
+// NewLinkPasswordLoginClient makes a sign-in client that sends every request
+// through transport. CommSync: transport is the LinkTransport of the sign-in.
+// A nil transport refuses every request.
+func NewLinkPasswordLoginClient(transport http.RoundTripper) *PasswordLoginClient {
+	if transport == nil {
+		transport = refusingTransport
+	}
 	jar := NewEmptyStringCookieJar()
-	cloned.Jar = jar
-	// Redirects are handled explicitly everywhere
-	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
 	return &PasswordLoginClient{
-		http:    &cloned,
+		http: &http.Client{
+			Transport: transport,
+			Timeout:   45 * time.Second,
+			Jar:       jar,
+			// Redirects are handled explicitly everywhere
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		jar:     jar,
-		headers: defaultBrowserHeaders.Clone(),
+		headers: http.Header{},
 		baseURL: "https://www.linkedin.com",
 	}
 }
@@ -115,7 +138,12 @@ func (c *PasswordLoginClient) request(ctx context.Context, stage, method, path s
 			return nil, nil, ctx.Err()
 		}
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to send login request")
-		return nil, nil, &PasswordLoginError{Kind: PasswordLoginUnavailable, Stage: stage}
+		loginErr := &PasswordLoginError{Kind: PasswordLoginUnavailable, Stage: stage}
+		// Keep only the gateway code. The URL error can hold request details.
+		if linkErr, ok := AsLinkError(err); ok {
+			loginErr.Cause = &LinkError{Code: linkErr.Code, Status: linkErr.Status}
+		}
+		return nil, nil, loginErr
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxLoginResponseBytes+1))

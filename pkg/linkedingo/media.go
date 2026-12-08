@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/util/jsontime"
@@ -149,11 +150,21 @@ func (c *Client) DownloadBytes(ctx context.Context, url string) ([]byte, error) 
 
 func (c *Client) getFileInfoFromHeadRequest(ctx context.Context, url string) (info event.FileInfo, filename string, err error) {
 	headResp, err := c.newAuthedRequest(http.MethodHead, url).Do(ctx, nil)
-	if err != nil {
+	if linkErr, ok := AsLinkError(err); ok {
+		// CommSync: the HEAD only fills in the details of the media. When
+		// the link cannot carry it, go on without them, so that the message
+		// still comes through.
+		zerolog.Ctx(ctx).Debug().
+			Str("link_error", linkErr.Code).
+			Msg("CommSync Link did not carry the media HEAD, using empty file info")
+		return info, "", nil
+	} else if err != nil {
 		return info, "", err
 	}
 	info.MimeType = headResp.Header.Get("Content-Type")
-	info.Size = int(headResp.ContentLength)
+	// CommSync: the link gateway streams the answer, so the length can be
+	// unknown (-1). Report an unknown size as 0.
+	info.Size = int(max(headResp.ContentLength, 0))
 	_, params, _ := mime.ParseMediaType(headResp.Header.Get("Content-Disposition"))
 	filename = params["filename"]
 	return
