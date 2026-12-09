@@ -84,6 +84,11 @@ upstream project.
    - CommSync calls the route for a send that has no status event after
      60 s. A status event can go missing, because bridgev2 keeps it in
      memory until it goes out, and a restart loses it.
+   - The bridge sets `bridge.cleanup_on_logout.enabled` to false when it
+     starts, and logs a warning when the config had it on. A logout cleanup
+     can delete the portals of the login and their message rows. CommSync
+     calls the route right after a sign-out, so with a cleanup the route
+     would always answer `{"delivered": false}`.
 
 The gateway and the program on the computer are not part of this
 repository.
