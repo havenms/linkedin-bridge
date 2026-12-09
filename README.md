@@ -68,5 +68,22 @@ upstream project.
      comes through with the title of the GIF.
    - A retry sends a copy of the request headers, so the cookies go once.
 
+5. **The result of each send.** CommSync reads the
+   `com.beeper.message_send_status` event of every send.
+   - The bridge sets `matrix.message_status_events` to true when it starts,
+     and logs a warning when the config had it off. Upstream sends no status
+     event when the setting is off.
+   - `GET /_matrix/provision/v3/commsync/message?event_id=<Matrix event ID>`
+     tells CommSync if LinkedIn took a send. It reads the message table of
+     the bridge only, and never sends a request to LinkedIn. It answers
+     `{"delivered": true, "at": <ms>}` only when three things are true. A
+     row with a LinkedIn message ID exists for the event. The user who asks
+     sent the event. That user holds the login of the conversation. Every
+     other case answers `{"delivered": false}`. The route has the same auth
+     as the other provisioning routes.
+   - CommSync calls the route for a send that has no status event after
+     60 s. A status event can go missing, because bridgev2 keeps it in
+     memory until it goes out, and a restart loses it.
+
 The gateway and the program on the computer are not part of this
 repository.
