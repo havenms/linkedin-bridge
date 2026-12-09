@@ -40,11 +40,18 @@ var _ bridgev2.TransactionIDGeneratingNetwork = (*LinkedInConnector)(nil)
 
 func (l *LinkedInConnector) Init(bridge *bridgev2.Bridge) {
 	l.Bridge = bridge
+	// CommSync reads the send status of every message (sendstatus.go). The
+	// matrix connector reads its config at send time, and Init runs before
+	// any connector starts, so no send goes out with the setting off.
+	if mx, ok := bridge.Matrix.(*matrix.Connector); ok && forceMessageStatusEvents(mx.Config) {
+		bridge.Log.Warn().Msg("matrix.message_status_events was false; the bridge sets it to true, because CommSync reads the status of every send")
+	}
 }
 
 func (l *LinkedInConnector) Start(ctx context.Context) error {
 	if mx, ok := l.Bridge.Matrix.(*matrix.Connector); ok && mx.Provisioning != nil && mx.Provisioning.Router != nil {
 		mx.Provisioning.Router.HandleFunc("POST /v3/commsync/direct/{identifier}", mx.Provisioning.PostCreateDM)
+		mx.Provisioning.Router.HandleFunc(CommSyncMessagePath, handleCommSyncMessage(mx.Provisioning, bridgeMessageStore{db: l.Bridge.DB}))
 	}
 	if l.Config.LinkGatewayURL == "" {
 		zerolog.Ctx(ctx).Warn().Msg("network.link_gateway_url is not set, so every LinkedIn request fails")
