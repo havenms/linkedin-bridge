@@ -45,6 +45,19 @@ func TestForceMessageStatusEvents(t *testing.T) {
 	assert.False(t, forceMessageStatusEvents(nil))
 }
 
+func TestForceNoLogoutCleanup(t *testing.T) {
+	on := &bridgeconfig.BridgeConfig{}
+	on.CleanupOnLogout.Enabled = true
+	assert.True(t, forceNoLogoutCleanup(on))
+	assert.False(t, on.CleanupOnLogout.Enabled)
+
+	off := &bridgeconfig.BridgeConfig{}
+	assert.False(t, forceNoLogoutCleanup(off))
+	assert.False(t, off.CleanupOnLogout.Enabled)
+
+	assert.False(t, forceNoLogoutCleanup(nil))
+}
+
 type fakeMessageStore struct {
 	messages map[id.EventID]*database.Message
 	logins   map[networkid.UserLoginID]*database.UserLogin

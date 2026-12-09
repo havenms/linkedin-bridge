@@ -61,6 +61,22 @@ func forceMessageStatusEvents(cfg *bridgeconfig.Config) bool {
 	return true
 }
 
+// forceNoLogoutCleanup sets bridge.cleanup_on_logout.enabled to false. It
+// returns true when the config had it on. A nil config changes nothing.
+//
+// A logout cleanup can delete the portals of the login, and the message rows
+// of a portal go with it. CommSync asks the send check about the open sends
+// of a login right after a sign-out, so with a cleanup the check would always
+// answer false, and a send that LinkedIn took would show Not delivered. The
+// upstream default is false.
+func forceNoLogoutCleanup(cfg *bridgeconfig.BridgeConfig) bool {
+	if cfg == nil || !cfg.CleanupOnLogout.Enabled {
+		return false
+	}
+	cfg.CleanupOnLogout.Enabled = false
+	return true
+}
+
 // commSyncMessageStore is the part of the bridge database that the send
 // check reads.
 type commSyncMessageStore interface {
