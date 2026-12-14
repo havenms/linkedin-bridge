@@ -24,6 +24,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/event"
@@ -166,7 +167,7 @@ func (c *Client) getFileInfoFromHeadRequest(ctx context.Context, url string) (in
 	// unknown (-1). Report an unknown size as 0.
 	info.Size = int(max(headResp.ContentLength, 0))
 	_, params, _ := mime.ParseMediaType(headResp.Header.Get("Content-Disposition"))
-	filename = params["filename"]
+	filename = strings.ToValidUTF8(params["filename"], "\uFFFD")
 	return
 }
 

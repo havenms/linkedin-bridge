@@ -18,6 +18,7 @@ import (
 )
 
 var moderatorPL = 50
+var replyDisabledSendPL = 75
 
 func (l *LinkedInClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	if id, pending := strings.CutPrefix(string(portal.ID), pendingPrefix); pending {
@@ -122,7 +123,34 @@ func (l *LinkedInClient) conversationToChatInfo(conv linkedingo.Conversation) (c
 	ci.CanBackfill = true
 	if conv.State != "" {
 		pending := conv.State == linkedingo.ConversationStatePending
-		ci.MessageRequest = ptr.Ptr(pending && !slices.ContainsFunc(conv.Messages.Elements, l.isOwnMessage))
+		sentMessage := slices.ContainsFunc(conv.Messages.Elements, l.isOwnMessage)
+		connected, known := l.connectionStatus(conv.ConversationParticipants)
+		ci.ExtraUpdates = func(ctx context.Context, portal *bridgev2.Portal) bool {
+			meta := portal.Metadata.(*PortalMetadata)
+			changed := meta.Pending != pending || sentMessage && !meta.SentMessage
+			meta.Pending = pending
+			meta.SentMessage = meta.SentMessage || sentMessage
+			if !known && portal.MXID != "" && needsAccept(portal) {
+				return changed
+			}
+			if messageRequest := needsAccept(portal) && !connected; portal.MessageRequest != messageRequest {
+				portal.MessageRequest = messageRequest
+				changed = true
+			}
+			return changed
+		}
+	}
+
+	ci.UserLocal = &bridgev2.UserLocalPortalInfo{}
+	if slices.Contains(conv.Categories, "STARRED") {
+		ci.UserLocal.Tag = ptr.Ptr(l.main.Config.PinnedTag)
+	} else if slices.Contains(conv.Categories, "ARCHIVE") {
+		ci.UserLocal.Tag = ptr.Ptr(l.main.Config.ArchiveTag)
+	}
+	if conv.NotificationStatus == linkedingo.NotificationStatusMute {
+		ci.UserLocal.MutedUntil = ptr.Ptr(event.MutedForever)
+	} else if conv.NotificationStatus == linkedingo.NotificationStatusActive {
+		ci.UserLocal.MutedUntil = ptr.Ptr(bridgev2.Unmuted)
 	}
 
 	if conv.DisabledFeatures != nil {
@@ -131,14 +159,14 @@ func (l *LinkedInClient) conversationToChatInfo(conv linkedingo.Conversation) (c
 			disabledFeatures = append(disabledFeatures, feature.DisabledFeature)
 		}
 		slices.Sort(disabledFeatures)
-		ci.ExtraUpdates = func(ctx context.Context, portal *bridgev2.Portal) bool {
+		ci.ExtraUpdates = bridgev2.MergeExtraUpdaters(ci.ExtraUpdates, func(ctx context.Context, portal *bridgev2.Portal) bool {
 			meta := portal.Metadata.(*PortalMetadata)
 			if slices.Equal(meta.DisabledFeatures, disabledFeatures) {
 				return false
 			}
 			meta.DisabledFeatures = disabledFeatures
 			return true
-		}
+		})
 	}
 
 	ci.Members = &bridgev2.ChatMemberList{
@@ -151,24 +179,79 @@ func (l *LinkedInClient) conversationToChatInfo(conv linkedingo.Conversation) (c
 			},
 		},
 	}
+	replyDisabled := slices.ContainsFunc(conv.DisabledFeatures, func(feature linkedingo.DisabledFeature) bool {
+		return feature.DisabledFeature == linkedingo.ConversationFeatureReply
+	})
+	if conv.DisabledFeatures != nil {
+		ci.Members.PowerLevels.EventsDefault = ptr.Ptr(0)
+	}
+	if replyDisabled {
+		ci.Members.PowerLevels.EventsDefault = ptr.Ptr(replyDisabledSendPL)
+		ci.Members.PowerLevels.Events[event.EventEncrypted] = 0
+		ci.Members.PowerLevels.Events[event.EventReaction] = 0
+		ci.Members.PowerLevels.Events[event.EventRedaction] = 0
+		ci.Members.PowerLevels.Events[event.BeeperDeleteChat] = 0
+		ci.Members.PowerLevels.Events[event.BeeperBlockUser] = 0
+	}
 	for _, participant := range conv.ConversationParticipants {
 		userInChat = userInChat || networkid.UserID(participant.EntityURN.ID()) == l.userID
 		sender := l.makeSender(participant)
-		powerLevel := 0
+		var powerLevel *int
 		if sender.IsFromMe {
-			powerLevel = moderatorPL
+			powerLevel = ptr.Ptr(moderatorPL)
+		} else if replyDisabled {
+			powerLevel = ptr.Ptr(replyDisabledSendPL)
+		} else if conv.DisabledFeatures != nil {
+			powerLevel = ptr.Ptr(0)
 		}
 		ci.Members.MemberMap[sender.Sender] = bridgev2.ChatMember{
 			EventSender: sender,
 			Membership:  event.MembershipJoin,
 			UserInfo:    ptr.Ptr(l.getMessagingParticipantUserInfo(participant)),
-			PowerLevel:  &powerLevel,
+			PowerLevel:  powerLevel,
 		}
 	}
 
 	return
 }
 
+func (l *LinkedInClient) connectionStatus(participants []linkedingo.MessagingParticipant) (connected, known bool) {
+	for _, participant := range participants {
+		member := participant.ParticipantType.Member
+		if networkid.UserID(participant.EntityURN.ID()) == l.userID {
+			continue
+		} else if member == nil {
+			return false, true
+		}
+		switch member.Distance {
+		case "":
+			return false, false
+		case linkedingo.MemberDistanceFirst:
+			connected = true
+		default:
+			return false, true
+		}
+	}
+	return connected, connected
+}
+
 func (l *LinkedInClient) isOwnMessage(msg linkedingo.Message) bool {
-	return networkid.UserID(msg.Sender.EntityURN.ID()) == l.userID
+	return networkid.UserID(msg.Sender.EntityURN.ID()) == l.userID &&
+		msg.MessageBodyRenderFormat != linkedingo.MessageBodyRenderFormatSystem &&
+		msg.MessageBodyRenderFormat != linkedingo.MessageBodyRenderFormatRecalled
+}
+
+func needsAccept(portal *bridgev2.Portal) bool {
+	meta := portal.Metadata.(*PortalMetadata)
+	return meta.Pending && !meta.SentMessage
+}
+
+func markSentMessage(ctx context.Context, portal *bridgev2.Portal) bool {
+	meta := portal.Metadata.(*PortalMetadata)
+	if meta.SentMessage && !portal.MessageRequest {
+		return false
+	}
+	meta.SentMessage = true
+	portal.MessageRequest = false
+	return true
 }

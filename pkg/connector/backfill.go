@@ -18,6 +18,8 @@ package connector
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +33,30 @@ import (
 var (
 	_ bridgev2.BackfillingNetworkAPI = (*LinkedInClient)(nil)
 )
+
+const missingDataRetries = 2
+
+func retryMissingData[T any](ctx context.Context, logMsg string, retriesLeft *int, fetch func() (T, error)) (T, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := fetch()
+		if *retriesLeft <= 0 || !errors.Is(err, linkedingo.ErrMissingGraphQLData) {
+			return resp, err
+		}
+		*retriesLeft--
+		now := time.Now()
+		retryIn := now.Truncate(time.Minute).Add(time.Minute).Sub(now) + time.Second
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Int("attempt", attempt+1).
+			Dur("retry_in", retryIn).
+			Msg(logMsg)
+		select {
+		case <-time.After(retryIn):
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
+	}
+}
 
 func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if strings.HasPrefix(string(fetchParams.Portal.ID), pendingPrefix) {
@@ -51,8 +77,11 @@ func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2
 
 	convURN := linkedingo.NewURN(fetchParams.Portal.ID)
 	var messages []linkedingo.Message
+	messageRetries := missingDataRetries
 	if fetchParams.Cursor != "" {
-		msgs, err := l.client.GetMessagesWithPrevCursor(ctx, convURN, string(fetchParams.Cursor), fetchParams.Count)
+		msgs, err := retryMissingData(ctx, "LinkedIn returned no messages, retrying after the per-minute limit resets", &messageRetries, func() (*linkedingo.CollectionResponse[linkedingo.MessageMetadata, linkedingo.Message], error) {
+			return l.client.GetMessagesWithPrevCursor(ctx, convURN, string(fetchParams.Cursor), fetchParams.Count)
+		})
 		if err != nil {
 			return nil, err
 		} else if len(msgs.Elements) == 0 {
@@ -65,7 +94,9 @@ func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2
 		if !fetchParams.Forward && fetchParams.AnchorMessage != nil {
 			before = fetchParams.AnchorMessage.Timestamp
 		}
-		msgs, err := l.client.GetMessagesBefore(ctx, convURN, before, fetchParams.Count)
+		msgs, err := retryMissingData(ctx, "LinkedIn returned no messages, retrying after the per-minute limit resets", &messageRetries, func() (*linkedingo.CollectionResponse[linkedingo.MessageMetadata, linkedingo.Message], error) {
+			return l.client.GetMessagesBefore(ctx, convURN, before, fetchParams.Count)
+		})
 		if err != nil {
 			return nil, err
 		} else if len(msgs.Elements) == 0 {
@@ -86,6 +117,7 @@ func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2
 	l.conversationStateLock.Unlock()
 
 	var skippedRecalled bool
+	reactorRetries := missingDataRetries
 	for _, msg := range messages {
 		log := log.With().Stringer("entity_urn", msg.EntityURN).Logger()
 		ctx := log.WithContext(ctx)
@@ -129,7 +161,9 @@ func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2
 		}
 
 		for _, rs := range msg.ReactionSummaries {
-			reactors, err := l.client.GetReactors(ctx, msg.EntityURN, rs.Emoji)
+			reactors, err := retryMissingData(ctx, "LinkedIn returned no reactors, retrying after the per-minute limit resets", &reactorRetries, func() (*linkedingo.CollectionResponse[any, linkedingo.MessagingParticipant], error) {
+				return l.client.GetReactors(ctx, msg.EntityURN, rs.Emoji)
+			})
 			if err != nil {
 				log.Err(err).Msg("failed to get reactors")
 				continue
@@ -150,9 +184,16 @@ func (l *LinkedInClient) FetchMessages(ctx context.Context, fetchParams bridgev2
 		}
 	}
 
+	if fetchParams.Forward && slices.ContainsFunc(messages, l.isOwnMessage) {
+		portal.UpdateInfo(ctx, &bridgev2.ChatInfo{ExtraUpdates: markSentMessage}, l.userLogin, nil, time.Time{})
+	}
+
 	resp.HasMore = len(resp.Messages) > 0 || (skippedRecalled && resp.Cursor != "" && resp.Cursor != fetchParams.Cursor)
 	if !resp.MarkRead && !lastRead.Time.IsZero() {
 		resp.ReadUpTo = lastRead.Time
+	}
+	if fetchParams.Forward && len(resp.Messages) > 0 {
+		l.resyncBlockedPortalOnMessage(ctx, portal)
 	}
 	return &resp, nil
 }

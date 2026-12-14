@@ -19,19 +19,33 @@ Matrix room: [#linkedin:maunium.net](https://matrix.to/#/#linkedin:maunium.net)
 
 ## CommSync changes
 This is the CommSync fork of mautrix-linkedin. The `commsync` branch adds
-the commits below on top of upstream commit
-[c79135a](https://github.com/mautrix/linkedin/commit/c79135a23c50358d3b4547c2ae4712099ea0158a).
-Each change is one commit. The code stays under the AGPL-3.0 license of the
-upstream project.
+the changes below on top of upstream commit
+[5f7b5dc](https://github.com/mautrix/linkedin/commit/5f7b5dc027d53326e9158fade7da886e85a7017f).
+Before 2026-12-14 the branch sat on upstream commit c79135a, with one
+commit per change. The commit "Move to upstream 5f7b5dc" brings the tree to
+the new base in one step, so the history of the branch stays as it was. The
+code stays under the AGPL-3.0 license of the upstream project.
 
-1. **Single-quoted sign-in page data.** A cherry-pick of upstream
-   [PR #143](https://github.com/mautrix/linkedin/pull/143), by its author.
+1. **The new LinkedIn sign-in page.** Upstream
+   [PR #165](https://github.com/mautrix/linkedin/pull/165) (two commits, by
+   its author, open upstream). LinkedIn now packs the actions of the
+   `/login` page as compact protobuf in React Flight text rows. Without it,
+   about one visitor in three cannot sign in with a password. The
+   single-quoted page data (upstream PR #143) is now in upstream itself.
+1a. **The V2 password encryption.** When the password field carries a
+   `PasswordEncryptionData` component (scheme
+   `EncryptionScheme_AES_GCM_RSA_2048_OAEP_SHA256_V2`), the bridge encrypts
+   the password as LinkedIn's web client does: RSA-OAEP-SHA256 wraps a random
+   AES-256 key, and AES-GCM with the page nonce encrypts the nonce timestamp
+   and the password. An unknown scheme or incomplete data stops the sign-in
+   before anything is sent. This change is meant for upstream.
 2. **The `commsync/direct` route.**
    `POST /_matrix/provision/v3/commsync/direct/{identifier}` finds the direct
    conversation with a member, or opens a pending room. The first text
    message in that room starts the LinkedIn conversation. The upstream
    `create_dm` route sends the text "New chat" to the person, and this route
-   sends nothing. The lookup uses code from upstream
+   sends nothing. The lookup uses `GetConversationsByRecipient`,
+   which upstream merged in
    [PR #107](https://github.com/mautrix/linkedin/pull/107).
 3. **One LinkedIn account on one Matrix user.** A sign-in to an account that
    another Matrix user holds gets HTTP 409 with

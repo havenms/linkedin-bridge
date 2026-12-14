@@ -7,6 +7,11 @@ displayname_template: "{{ with .Organization }}{{ . }}{{ else }}{{ .FirstName }}
 # Log login response payloads at debug level. Any sensitive information will be redacted first.
 log_redacted_login_responses: false
 
+# Tag to apply to starred chats on LinkedIn.
+pinned_tag: m.favourite
+# Tag to apply to archived chats on LinkedIn.
+# Set to m.lowpriority to move them to low priority.
+archive_tag:
 # CommSync Link: the base URL of the private request endpoint of the link
 # gateway, for example http://127.0.0.1:8444. Every LinkedIn request goes
 # through it, and a program on the person's own computer makes the request.

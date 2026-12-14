@@ -51,6 +51,8 @@ type Client struct {
 	serviceVersion string
 
 	conversationsSyncToken string
+
+	deleteConversationLock sync.Mutex
 }
 
 // NewClient makes a client for one sign-in. transport carries every request

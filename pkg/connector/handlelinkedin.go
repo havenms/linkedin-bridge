@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -63,15 +63,35 @@ func (l *LinkedInClient) onDecoratedEvent(ctx context.Context, decoratedEvent *l
 		}
 		l.onRealtimeConversations(ctx, conv)
 	case linkedingo.RealtimeEventTopicConversationDelete:
-		l.onRealtimeConversationDelete(ctx, decoratedEvent.Payload.Data.DecoratedConversationDelete.Result)
+		if data.DecoratedConversationDelete == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeConversationDelete(ctx, data.DecoratedConversationDelete.Result)
 	case linkedingo.RealtimeEventTopicMessages:
-		l.onRealtimeMessage(ctx, decoratedEvent.Payload.Data.DecoratedMessage.Result)
+		if data.DecoratedMessage == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeMessage(ctx, data.DecoratedMessage.Result)
 	case linkedingo.RealtimeEventTopicTypingIndicators:
+		if data.DecoratedTypingIndicator == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
 		l.onRealtimeTypingIndicator(decoratedEvent)
 	case linkedingo.RealtimeEventTopicMessageSeenReceipts:
-		l.onRealtimeMessageSeenReceipts(ctx, decoratedEvent.Payload.Data.DecoratedSeenReceipt.Result)
+		if data.DecoratedSeenReceipt == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeMessageSeenReceipts(ctx, data.DecoratedSeenReceipt.Result)
 	case linkedingo.RealtimeEventTopicMessageReactionSummaries:
-		l.onRealtimeReactionSummaries(ctx, decoratedEvent.Payload.Data.DecoratedReactionSummary.Result)
+		if data.DecoratedReactionSummary == nil {
+			log.Warn().Str("payload_type", data.Type).Msg("Realtime event has no decoration")
+			return
+		}
+		l.onRealtimeReactionSummaries(ctx, data.DecoratedReactionSummary.Result)
 	case linkedingo.RealtimeEventTopicReplySuggestionV2, linkedingo.RealtimeEventTopicSecondaryPreviewBanner, linkedingo.RealtimeEventTopicMemberVerification:
 		log.Debug().Msg("Ignoring event topic")
 	default:
@@ -82,7 +102,7 @@ func (l *LinkedInClient) onDecoratedEvent(ctx context.Context, decoratedEvent *l
 func (l *LinkedInClient) onRealtimeConversations(ctx context.Context, conv *linkedingo.Conversation) {
 	if conv != nil {
 		convs := []linkedingo.Conversation{*conv}
-		l.handleConversations(ctx, convs, new(int))
+		l.handleConversations(ctx, convs, new(int), nil)
 	} else {
 		l.getConversationsBySyncToken(ctx)
 	}
@@ -144,7 +164,7 @@ func (l *LinkedInClient) onRealtimeMessage(ctx context.Context, msg linkedingo.M
 
 	chatInfo, _ := l.conversationToChatInfo(msg.Conversation)
 	if l.isOwnMessage(msg) {
-		chatInfo.MessageRequest = ptr.Ptr(false)
+		chatInfo.ExtraUpdates = bridgev2.MergeExtraUpdaters(chatInfo.ExtraUpdates, markSentMessage)
 	}
 	l.main.Bridge.QueueRemoteEvent(l.userLogin, &simplevent.ChatResync{
 		EventMeta: meta.WithType(bridgev2.RemoteEventChatResync),
@@ -162,13 +182,20 @@ func (l *LinkedInClient) onRealtimeMessage(ctx context.Context, msg linkedingo.M
 	case linkedingo.MessageBodyRenderFormatDefault:
 		evt.EventMeta = meta.WithType(bridgev2.RemoteEventMessage)
 	case linkedingo.MessageBodyRenderFormatEdited:
-		evt.EventMeta = meta.WithType(bridgev2.RemoteEventEdit)
+		editEvt := evt
+		editEvt.EventMeta = meta.WithType(bridgev2.RemoteEventEdit)
+		evt.EventMeta = meta.WithType(bridgev2.RemoteEventMessageUpsert)
+		evt.ConvertMessageFunc = l.convertUnbridgedEditToMatrix
+		evt.HandleExistingFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg linkedingo.Message) (bridgev2.UpsertResult, error) {
+			return bridgev2.UpsertResult{SubEvents: []bridgev2.RemoteEvent{&editEvt}}, nil
+		}
 	case linkedingo.MessageBodyRenderFormatSystem:
 		log.Info().Msg("Ignoring system message")
 		return
 	default:
 		log.Warn().Str("message_body_render_format", string(msg.MessageBodyRenderFormat)).Msg("Unknown render format")
 	}
+	evt.PreHandleFunc = l.resyncBlockedPortalOnMessage
 	l.main.Bridge.QueueRemoteEvent(l.userLogin, &evt)
 }
 
@@ -269,9 +296,10 @@ func (l *LinkedInClient) onRealtimeReactionSummaries(ctx context.Context, summar
 				Stringer("message_id", summary.Message.EntityURN).
 				Stringer("sender", summary.Actor.EntityURN)
 		},
-		PortalKey: messageData.Room,
-		Timestamp: time.Now(),
-		Sender:    l.makeSender(summary.Actor),
+		PortalKey:     messageData.Room,
+		Timestamp:     time.Now(),
+		Sender:        l.makeSender(summary.Actor),
+		PreHandleFunc: l.resyncBlockedPortalOnMessage,
 	}
 	if !summary.ReactionAdded {
 		meta.Type = bridgev2.RemoteEventReactionRemove

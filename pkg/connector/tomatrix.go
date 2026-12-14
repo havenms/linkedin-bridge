@@ -83,6 +83,10 @@ func (l *LinkedInClient) convertToMatrix(ctx context.Context, portal *bridgev2.P
 		switch {
 		case rc.Audio != nil:
 			part, err = l.convertAudioToMatrix(ctx, portal, intent, rc.Audio)
+		case rc.AwayMessage != nil:
+			l.convertAwayMessageToMatrix(ctx, &cm, &textPart, rc.AwayMessage)
+		case rc.CallMessageContent != nil:
+			convertCallToMatrix(&cm, &textPart, rc.CallMessageContent)
 		case rc.ExternalMedia != nil:
 			part, err = l.convertExternalMediaToMatrix(ctx, portal, intent, rc.ExternalMedia)
 		case rc.File != nil:
@@ -125,10 +129,14 @@ func (l *LinkedInClient) convertToMatrix(ctx context.Context, portal *bridgev2.P
 			cm.ReplyTo = &networkid.MessageOptionalPartID{
 				MessageID: rc.RepliedMessageContent.OriginalMessage.MessageID(),
 			}
+		case rc.UnavailableContent != nil:
+			convertUnavailableContentToMatrix(&cm, &textPart, rc.UnavailableContent)
 		case rc.VectorImage != nil:
 			part, err = l.convertVectorImageToMatrix(ctx, portal, intent, rc.VectorImage)
 		case rc.Video != nil:
 			part, err = l.convertVideoToMatrix(ctx, portal, intent, rc.Video)
+		case rc.VideoMeeting != nil:
+			convertVideoMeetingToMatrix(&cm, &textPart, msg, rc.VideoMeeting)
 		default:
 		}
 		if err != nil {
@@ -140,6 +148,9 @@ func (l *LinkedInClient) convertToMatrix(ctx context.Context, portal *bridgev2.P
 
 	cm.MergeCaption()
 
+	if len(cm.Parts) == 0 && msg.RenderContentFallback != "" && msg.MessageBodyRenderFormat != linkedingo.MessageBodyRenderFormatRecalled {
+		appendNotice(&cm, &textPart, msg.RenderContentFallback)
+	}
 	if len(cm.Parts) == 0 {
 		zerolog.Ctx(ctx).Warn().
 			Str("body_text", msg.Body.Text).
@@ -152,17 +163,81 @@ func (l *LinkedInClient) convertToMatrix(ctx context.Context, portal *bridgev2.P
 	return &cm, nil
 }
 
+func appendToText(cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, msgType event.MessageType, body, html string) {
+	if *textPart == nil {
+		*textPart = &bridgev2.ConvertedMessagePart{
+			Type:    event.EventMessage,
+			Content: &event.MessageEventContent{MsgType: msgType, Body: body, Format: event.FormatHTML, FormattedBody: html},
+		}
+		cm.Parts = append(cm.Parts, *textPart)
+		return
+	}
+	(*textPart).Content.EnsureHasHTML()
+	(*textPart).Content.Body += "\n\n" + body
+	(*textPart).Content.FormattedBody += "<br><br>" + html
+}
+
+func appendNotice(cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, lines ...string) {
+	body := strings.Join(lines, "\n")
+	appendToText(cm, textPart, event.MsgNotice, body, event.TextToHTML(body))
+}
+
+func (l *LinkedInClient) convertAwayMessageToMatrix(ctx context.Context, cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, away *linkedingo.AwayMessage) {
+	if away.Text.Text == "" || (*textPart != nil && (*textPart).Content.Body == away.Text.Text) {
+		return
+	}
+	content, err := linkedinfmt.Parse(ctx, away.Text.Text, away.Text.Attributes, l.linkedinFmtParams)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("failed to parse away message text")
+		return
+	}
+	content.EnsureHasHTML()
+	if away.FooterText.Text != "" {
+		content.Body += "\n\n" + away.FooterText.Text
+		content.FormattedBody += "<br><br><em>" + event.TextToHTML(away.FooterText.Text) + "</em>"
+	}
+	appendToText(cm, textPart, event.MsgText, content.Body, content.FormattedBody)
+}
+
+func convertCallToMatrix(cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, call *linkedingo.CallMessage) {
+	body := "Call"
+	if call.CallStatus == linkedingo.CallStatusMissed {
+		body = "Missed call"
+	}
+	appendNotice(cm, textPart, body)
+}
+
+func convertUnavailableContentToMatrix(cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, content *linkedingo.UnavailableContent) {
+	body := "This content is currently unavailable."
+	if content.UnavailableReason.Text != "" {
+		body = content.UnavailableReason.Text
+	}
+	appendNotice(cm, textPart, body)
+}
+
+func convertVideoMeetingToMatrix(cm *bridgev2.ConvertedMessage, textPart **bridgev2.ConvertedMessagePart, msg linkedingo.Message, meeting *linkedingo.VideoMeeting) {
+	lines := []string{"Video meeting"}
+	conversationID := msg.Conversation.EntityURN.ID()
+	if conversationID == "" {
+		conversationID = msg.ConversationURN.ID()
+	}
+	threadID := strings.TrimSuffix(conversationID[strings.LastIndex(conversationID, ",")+1:], ")")
+	if meeting.VideoMeeting != nil && meeting.VideoMeeting.EntityURN.ID() != "" && threadID != "" {
+		lines = append(lines, fmt.Sprintf("Join video meeting: https://www.linkedin.com/thread/%s/conference/%s", threadID, meeting.VideoMeeting.EntityURN.ID()))
+	}
+	appendNotice(cm, textPart, lines...)
+}
+
 func (l *LinkedInClient) convertEditToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg linkedingo.Message) (*bridgev2.ConvertedEdit, error) {
+	editHash, err := getEditHash(msg)
+	if err != nil {
+		return nil, err
+	}
+	if existingMeta, ok := existing[0].Metadata.(*MessageMetadata); ok && bytes.Equal(existingMeta.EditHash, editHash) {
+		return nil, fmt.Errorf("%w: edit body is unchanged", bridgev2.ErrIgnoringRemoteEvent)
+	}
 	if len(existing) != 1 {
 		return nil, fmt.Errorf("editing a message that was bridged as multiple parts is not supported")
-	}
-	bodyJSON, err := json.Marshal(msg.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal edit body: %w", err)
-	}
-	editHash := sha256.Sum256(bodyJSON)
-	if existingMeta, ok := existing[0].Metadata.(*MessageMetadata); ok && bytes.Equal(existingMeta.EditHash, editHash[:]) {
-		return nil, fmt.Errorf("%w: edit body is unchanged", bridgev2.ErrIgnoringRemoteEvent)
 	}
 	converted, err := l.convertToMatrix(ctx, portal, intent, msg)
 	if err != nil {
@@ -178,10 +253,46 @@ func (l *LinkedInClient) convertEditToMatrix(ctx context.Context, portal *bridge
 		meta = &MessageMetadata{}
 		editPart.Part.Metadata = meta
 	}
-	meta.EditHash = editHash[:]
+	meta.EditHash = editHash
 	return &bridgev2.ConvertedEdit{
 		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
 	}, nil
+}
+
+func (l *LinkedInClient) convertUnbridgedEditToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg linkedingo.Message) (*bridgev2.ConvertedMessage, error) {
+	newer, err := l.main.Bridge.DB.Message.GetFirstNonFakePartAfterTime(ctx, portal.PortalKey, msg.DeliveredAt.Time)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check for messages after edit target: %w", err)
+	} else if newer != nil {
+		return nil, fmt.Errorf("%w: edit target not found and newer messages are already bridged", bridgev2.ErrIgnoringRemoteEvent)
+	}
+	editHash, err := getEditHash(msg)
+	if err != nil {
+		return nil, err
+	}
+	converted, err := l.convertToMatrix(ctx, portal, intent, msg)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range converted.Parts {
+		meta, ok := part.DBMetadata.(*MessageMetadata)
+		if !ok || meta == nil {
+			meta = &MessageMetadata{}
+			part.DBMetadata = meta
+		}
+		meta.EditHash = editHash
+	}
+	zerolog.Ctx(ctx).Debug().Msg("Edit target was never bridged, bridging edited message as a new message")
+	return converted, nil
+}
+
+func getEditHash(msg linkedingo.Message) ([]byte, error) {
+	bodyJSON, err := json.Marshal(msg.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal edit body: %w", err)
+	}
+	editHash := sha256.Sum256(bodyJSON)
+	return editHash[:], nil
 }
 
 func (l *LinkedInClient) convertToDirectMedia(ctx context.Context, portal *bridgev2.Portal, content *event.MessageEventContent, url string, expiresAt jsontime.UnixMilli) (*bridgev2.ConvertedMessagePart, error) {

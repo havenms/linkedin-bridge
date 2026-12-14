@@ -47,13 +47,29 @@ type UserLoginMetadata struct {
 	XLIPageInstance         string                      `json:"x_li_page_instance,omitempty"`
 	BrowserHeaders          http.Header                 `json:"browser_headers,omitempty"`
 	ConversationsSyncToken  string                      `json:"conversations_sync_token,omitempty"`
-	ConversationsSyncedUpTo jsontime.UnixMilli          `json:"conversations_synced_up_to,omitempty"`
+	ConversationsSyncedUpTo jsontime.UnixMilli          `json:"conversations_paged_up_to,omitempty"`
+
+	PartialSyncStart  jsontime.UnixMilli `json:"partial_sync_start,omitempty"`
+	PartialSyncOldest jsontime.UnixMilli `json:"partial_sync_oldest,omitempty"`
+
 	// CommSync: the link credential of this sign-in (see link.go).
 	LinkLogin string `json:"link_login,omitempty"`
 }
 
+func (m *UserLoginMetadata) CopyFrom(other any) {
+	updated := other.(*UserLoginMetadata)
+	m.Cookies = updated.Cookies
+	m.XLITrack = updated.XLITrack
+	m.XLIPageInstance = updated.XLIPageInstance
+	m.BrowserHeaders = updated.BrowserHeaders
+	// CommSync: a new sign-in replaces the link credential.
+	m.LinkLogin = updated.LinkLogin
+}
+
 type PortalMetadata struct {
 	DisabledFeatures []linkedingo.ConversationFeature `json:"disabled_features,omitempty"`
+	Pending          bool                             `json:"pending,omitzero"`
+	SentMessage      bool                             `json:"sent_message,omitzero"`
 }
 
 type MessageMetadata struct {

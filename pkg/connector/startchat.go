@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix"
@@ -121,7 +122,7 @@ func (l *LinkedInClient) createChat(ctx context.Context, chatInfo *bridgev2.Chat
 			Membership:  event.MembershipJoin,
 		}
 	}
-	resp, err := l.client.NewChat(ctx, ptr.Val(chatInfo.Name), participants)
+	resp, err := l.client.NewChat(ctx, ptr.Val(chatInfo.Name), participants, linkedingo.SendMessageBody{Text: "New chat"}, nil, uuid.NewString())
 
 	if err != nil {
 		return nil, err
@@ -131,6 +132,7 @@ func (l *LinkedInClient) createChat(ctx context.Context, chatInfo *bridgev2.Chat
 		ID:       networkid.PortalID(resp.Data.ConversationURN.String()),
 		Receiver: l.userLogin.ID,
 	}
+	chatInfo.ExtraUpdates = markSentMessage
 	return &bridgev2.CreateChatResponse{
 		PortalKey:  portalKey,
 		PortalInfo: chatInfo,

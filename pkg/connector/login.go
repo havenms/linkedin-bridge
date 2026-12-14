@@ -22,6 +22,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -35,13 +38,13 @@ const FlowIDCookies = "cookies"
 func (lc *LinkedInConnector) GetLoginFlows() []bridgev2.LoginFlow {
 	return []bridgev2.LoginFlow{
 		{
-			Name:        "Cookies",
-			Description: "Log in using cookies from linkedin.com",
+			Name:        msgFlowCookiesName.Message(),
+			Description: msgFlowCookiesDescription.Message(),
 			ID:          FlowIDCookies,
 		},
 		{
-			Name:        "Email and password",
-			Description: "Log in using your email/phone and password",
+			Name:        msgFlowPasswordName.Message(),
+			Description: msgFlowPasswordDescription.Message(),
 			ID:          FlowIDPassword,
 		},
 	}
@@ -86,6 +89,48 @@ var ErrLoginInUse = bridgev2.RespError{
 
 const cookieLoginBrowserHeaderPrefix = "fi.mau.linkedin.login.header."
 
+// Hides third-party sign-in buttons, which don't work in webviews, and keeps the login screen sized to the viewport.
+const cookieLoginExtractJS = `(() => {
+	if (!window.__mautrixLinkedInLogin) {
+		window.__mautrixLinkedInLogin = true;
+		const hide = el => el.style.setProperty("display", "none", "important");
+		const hideSSO = () => {
+			const starts = [
+				...document.querySelectorAll('iframe[src*="accounts.google.com/gsi"]'),
+				...[...document.querySelectorAll("button")].filter(b => b.textContent.length < 60 && /\b(apple|passkey)\b/i.test(b.textContent)),
+			];
+			for (const start of starts) {
+				let box = start;
+				while (box.parentElement && !box.parentElement.querySelector("input")) box = box.parentElement;
+				if (!box.parentElement || box.style.display === "none") continue;
+				hide(box);
+				const divider = box.nextElementSibling;
+				if (divider && !divider.querySelector("input") && divider.textContent.trim().toLowerCase() === "or") hide(divider);
+			}
+		};
+		const fixHeight = () => {
+			const screen = document.querySelector("[data-sdui-screen]")?.firstElementChild;
+			if (screen && screen.offsetHeight !== innerHeight) screen.style.setProperty("height", innerHeight + "px", "important");
+		};
+		const update = () => {
+			if (!/^\/(login|checkpoint|uas)/.test(location.pathname)) return;
+			hideSSO();
+			fixHeight();
+		};
+		const start = () => {
+			if (!document.head) return setTimeout(start, 50);
+			const style = document.createElement("style");
+			style.textContent = ".alternate-signin-container, #checkpointGoogleOneTapContainerId { display: none !important; }";
+			document.head.appendChild(style);
+			update();
+			new MutationObserver(update).observe(document.documentElement, { childList: true, subtree: true });
+			(window.visualViewport || window).addEventListener("resize", update);
+		};
+		start();
+	}
+	return Promise.resolve({%q: navigator.userAgent});
+})()`
+
 var browserHeaderNames = []string{
 	"User-Agent",
 	"Sec-Ch-Ua",
@@ -100,10 +145,10 @@ func (c *CookieLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	step := &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeCookies,
 		StepID:       CookieLoginStepIDCookies,
-		Instructions: "Enter a JSON object with your cookies, or a cURL command copied from browser devtools. It is recommended that you use a tab opened in Incognito/Private browsing mode and close the browser **before** pasting the cookies.",
+		Instructions: msgStepCookiesInstructions.Message(),
 		CookiesParams: &bridgev2.LoginCookiesParams{
-			URL:       "https://linkedin.com/login",
-			ExtractJS: fmt.Sprintf(`Promise.resolve({%q: navigator.userAgent})`, cookieLoginBrowserHeaderPrefix+"user-agent"),
+			URL:       "https://www.linkedin.com/login",
+			ExtractJS: fmt.Sprintf(cookieLoginExtractJS, cookieLoginBrowserHeaderPrefix+"user-agent"),
 			// Keep the webview open until the feed loads so it doesn't close
 			// before the user finishes 2FA.
 			WaitForURLPattern: `^https://www\.linkedin\.com/feed.*$`,
@@ -170,7 +215,9 @@ func (c *CookieLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 func (c *CookieLogin) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
 	jar, err := linkedingo.NewJarFromCookieHeader(cookies[CookieLoginCookieHeaderField])
 	if err != nil {
-		return nil, err
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to parse submitted LinkedIn cookies")
+		return nil, bridgev2.RespError(mautrix.MInvalidParam.WithMessage("No valid LinkedIn cookies were provided. Please log in again and export a fresh set.")).
+			WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
 	}
 	if linkLogin := cookies[LinkLoginField]; linkLogin != "" {
 		c.linkLogin = linkLogin
@@ -246,7 +293,7 @@ func (lc *LinkedInConnector) completeLinkedInLogin(ctx context.Context, user *br
 	return &bridgev2.LoginStep{
 		Type:           bridgev2.LoginStepTypeComplete,
 		StepID:         CookieLoginStepIDComplete,
-		Instructions:   fmt.Sprintf("Successfully logged in as %s", remoteName),
+		Instructions:   msgStepCompleteInstructions.Render(l10n.Params{"name": remoteName}),
 		CompleteParams: &bridgev2.LoginCompleteParams{UserLoginID: ul.ID, UserLogin: ul},
 	}, nil
 }

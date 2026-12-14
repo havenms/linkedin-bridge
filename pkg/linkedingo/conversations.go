@@ -21,8 +21,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
-	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/jsontime"
@@ -127,11 +125,19 @@ type Conversation struct {
 	GroupChat                bool                             `json:"groupChat,omitempty"`
 	ConversationParticipants []MessagingParticipant           `json:"conversationParticipants,omitempty"`
 	Read                     bool                             `json:"read,omitempty"`
+	NotificationStatus       NotificationStatus               `json:"notificationStatus,omitempty"`
 	Messages                 CollectionResponse[any, Message] `json:"messages,omitempty"`
 	Categories               []string                         `json:"categories,omitempty"`
 	State                    ConversationState                `json:"state,omitempty"`
 	DisabledFeatures         []DisabledFeature                `json:"disabledFeatures,omitempty"`
 }
+
+type NotificationStatus string
+
+const (
+	NotificationStatusActive NotificationStatus = "ACTIVE"
+	NotificationStatusMute   NotificationStatus = "MUTE"
+)
 
 type ConversationState string
 
@@ -147,6 +153,7 @@ type DisabledFeature struct {
 type ConversationFeature string
 
 const (
+	ConversationFeatureReply             ConversationFeature = "REPLY"
 	ConversationFeatureReactions         ConversationFeature = "REACTIONS"
 	ConversationFeatureEditMessage       ConversationFeature = "EDIT_MESSAGE"
 	ConversationFeatureDeleteMessage     ConversationFeature = "DELETE_MESSAGE"
@@ -180,7 +187,12 @@ type MemberParticipantInfo struct {
 	ProfilePicture *VectorImage   `json:"profilePicture,omitempty"`
 	Pronoun        any            `json:"pronoun,omitempty"`
 	Headline       AttributedText `json:"headline,omitempty"`
+	Distance       MemberDistance `json:"distance,omitempty"`
 }
+
+type MemberDistance string
+
+const MemberDistanceFirst MemberDistance = "DISTANCE_1"
 
 // OrganizationParticipantInfo represents a
 // com.linkedin.messenger.OrganizationParticipantInfo object.
@@ -204,20 +216,20 @@ type AgentParticipantInfo struct {
 	ProfilePicture *VectorImage   `json:"profilePicture,omitempty"`
 }
 
-func (c *Client) GetConversationsUpdatedBefore(ctx context.Context, updatedBefore time.Time) (*CollectionResponse[ConversationCursorMetadata, Conversation], error) {
+func (c *Client) GetConversationsPage(ctx context.Context, nextCursor string) (*CollectionResponse[ConversationCursorMetadata, Conversation], error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
 	zerolog.Ctx(ctx).Info().
-		Time("updated_before", updatedBefore).
-		Msg("Getting conversations updated before")
+		Bool("has_cursor", nextCursor != "").
+		Msg("Getting conversations page")
 	var response GraphQlResponse
 	_, err := c.newAuthedRequest(http.MethodGet, linkedInVoyagerMessagingGraphQLURL).
 		WithGraphQLQuery(graphQLQueryIDMessengerConversationsWithCursor, map[string]string{
-			"mailboxUrn":        url.QueryEscape(c.userEntityURN.WithPrefix("urn", "li", "fsd_profile").String()),
-			"lastUpdatedBefore": strconv.Itoa(int(updatedBefore.UnixMilli())),
-			"count":             "20",
-			"query":             "(predicateUnions:List((conversationCategoryPredicate:(category:PRIMARY_INBOX))))",
+			"mailboxUrn": url.QueryEscape(c.userEntityURN.WithPrefix("urn", "li", "fsd_profile").String()),
+			"nextCursor": url.QueryEscape(nextCursor),
+			"count":      "20",
+			"query":      "(predicateUnions:List((conversationCategoryPredicate:(category:PRIMARY_INBOX))))",
 		}).
 		Do(ctx, &response)
 	if err != nil {
@@ -278,11 +290,14 @@ func (c *Client) GetConversationsByRecipient(ctx context.Context, recipient URN)
 }
 
 func (c *Client) DeleteConversation(ctx context.Context, conversationURN URN) error {
+	c.deleteConversationLock.Lock()
+	defer c.deleteConversationLock.Unlock()
 	url := fmt.Sprintf("%s/%s", linkedInMessagingDashMessengerConversationsURL, url.QueryEscape(conversationURN.String()))
 	req := c.newAuthedRequest(http.MethodDelete, url).
 		WithCSRF().
 		WithWebpageHeaders().
-		WithXLIHeaders()
+		WithXLIHeaders().
+		WithThrottleRetry()
 	_, err := req.Do(ctx, nil)
 	return err
 }
@@ -303,6 +318,41 @@ func (c *Client) RenameConversation(ctx context.Context, conversationURN URN, ti
 		WithXLIHeaders().
 		WithJSONPayload(body)
 	_, err := req.Do(ctx, nil)
+	return err
+}
+
+type conversationCategoryPayload struct {
+	ConversationURNs []URN  `json:"conversationUrns"`
+	Category         string `json:"category"`
+}
+
+func (c *Client) SetConversationStarred(ctx context.Context, conversationURN URN, starred bool) error {
+	action := "removeCategory"
+	if starred {
+		action = "addCategory"
+	}
+	_, err := c.newAuthedRequest(http.MethodPost, linkedInMessagingDashMessengerConversationsURL).
+		WithQueryParam("action", action).
+		WithCSRF().
+		WithContentType(contentTypePlaintextUTF8).
+		WithXLIHeaders().
+		WithJSONPayload(conversationCategoryPayload{ConversationURNs: []URN{conversationURN}, Category: "STARRED"}).
+		Do(ctx, nil)
+	return err
+}
+
+type NotificationStatusBody struct {
+	NotificationStatus NotificationStatus `json:"notificationStatus"`
+}
+
+func (c *Client) SetNotificationStatus(ctx context.Context, conversationURN URN, status NotificationStatus) error {
+	url := fmt.Sprintf("%s/%s", linkedInMessagingDashMessengerConversationsURL, url.QueryEscape(conversationURN.String()))
+	body := GraphQLPatchBody{Patch: Patch{Set: NotificationStatusBody{NotificationStatus: status}}}
+	_, err := c.newAuthedRequest(http.MethodPost, url).
+		WithCSRF().
+		WithXLIHeaders().
+		WithJSONPayload(body).
+		Do(ctx, nil)
 	return err
 }
 

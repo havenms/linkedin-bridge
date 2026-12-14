@@ -49,6 +49,7 @@ type authedRequest struct {
 	body        io.Reader
 
 	skipSessionCheck bool
+	retryThrottled   bool
 
 	client *Client
 }
@@ -190,6 +191,16 @@ func (a *authedRequest) WithCSRF() *authedRequest {
 		return nil
 	}
 	return a.WithHeader("csrf-token", a.client.getCSRFToken())
+}
+
+// WithThrottleRetry retries 429 and 500 like the other transient 50x statuses.
+// LinkedIn answers a burst of conversation deletes with 500 instead of 429.
+func (a *authedRequest) WithThrottleRetry() *authedRequest {
+	if a == nil {
+		return nil
+	}
+	a.retryThrottled = true
+	return a
 }
 
 func (a *authedRequest) WithoutSessionCheck() *authedRequest {
@@ -364,7 +375,8 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 				Dur("duration", dur).
 				Dur("retry_in", retryIn).
 				Msg("Failed to send request, retrying")
-		} else if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+		} else if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout ||
+			a.retryThrottled && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusInternalServerError) {
 			// CommSync: an answer from LinkedIn means that it got the
 			// request. A 5xx does not prove that a write did nothing, so a
 			// retry could send a message twice. Only a GET or a HEAD tries
@@ -380,14 +392,14 @@ func (a *authedRequest) DoRaw(ctx context.Context) (*http.Response, error) {
 				log.Error().
 					Dur("duration", dur).
 					Int("status", resp.StatusCode).
-					Msg("HTTP 50x while sending request, not retrying anymore")
+					Msg("Retryable HTTP status while sending request, not retrying anymore")
 				return resp, nil
 			}
 			log.Warn().
 				Dur("duration", dur).
 				Int("status", resp.StatusCode).
 				Dur("retry_in", retryIn).
-				Msg("HTTP 50x while sending request, retrying")
+				Msg("Retryable HTTP status while sending request, retrying")
 		} else {
 			log.Debug().
 				Int("status", resp.StatusCode).

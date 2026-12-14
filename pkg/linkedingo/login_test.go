@@ -19,9 +19,12 @@ package linkedingo
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -29,9 +32,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,10 +48,17 @@ import (
 
 func passwordBootstrapFixture(t *testing.T, encryption ...*loginEncryption) string {
 	t.Helper()
+	return passwordBootstrapFixtureWith(t, nil, nil, encryption...)
+}
+
+// passwordBootstrapFixtureWith adds payload fields and extra Flight rows, such as a password input component.
+func passwordBootstrapFixtureWith(t *testing.T, extraPayload map[string]any, extraRows []any, encryption ...*loginEncryption) string {
+	t.Helper()
 	payload := map[string]any{
 		"authenticationType": "AuthenticationType_PASSWORD", "isLoginWithProfile": false,
 		"bcookie": "from-bootstrap", "bscookie": "server-action-cookie",
 	}
+	maps.Copy(payload, extraPayload)
 	var requestedKeys []any
 	for _, field := range []string{"rememberMeOptInCheckboxState", "apfc", "identifier", "password"} {
 		payload[field] = map[string]any{"key": field + "-state", "namespace": "MemoryNamespace"}
@@ -68,6 +80,9 @@ func passwordBootstrapFixture(t *testing.T, encryption ...*loginEncryption) stri
 		// Encryption metadata may occur after the first password action.
 		e := encryption[0]
 		rows = append(rows, "2:"+string(mustJSON(t, map[string]any{"rsaPublicKey": e.PublicKey, "encryptionSalt": e.Salt, "tokenTtlMs": e.TokenTTL}))+"\n")
+	}
+	for i, row := range extraRows {
+		rows = append(rows, fmt.Sprintf("%x:%s\n", 3+i, mustJSON(t, row)))
 	}
 	chunks, err := json.Marshal(rows)
 	require.NoError(t, err)
@@ -147,6 +162,189 @@ func TestPasswordLoginEncryptionFailsClosed(t *testing.T) {
 		assert.True(t, IsPasswordLoginError(err, PasswordLoginUnsupported))
 		assert.NotContains(t, err.Error(), "secret-password")
 		assert.Zero(t, posts)
+	}
+}
+
+// passwordEncryptionFixture mirrors the PasswordEncryptionData attached to the
+// password input and the fields that the authenticate payload echoes.
+func passwordEncryptionFixture(publicKey, scheme, nonce string, created int64) (component map[string]any, payload map[string]any) {
+	stringExpression := func(value string) map[string]any {
+		return map[string]any{
+			"$type":      "proto.sdui.expressions.StringExpression",
+			"expression": map[string]any{"$case": "stringValue", "stringValue": value}, "isReactive": false,
+		}
+	}
+	component = map[string]any{
+		"valueStateKey": map[string]any{"key": map[string]any{"value": map[string]any{"$case": "id", "id": "password-state"}}, "isEncrypted": true},
+		"passwordEncryptionData": map[string]any{
+			"$type":            passwordEncryptionDataType,
+			"encryptionScheme": scheme,
+			"publicKey":        stringExpression(publicKey),
+			"nonce":            stringExpression(nonce),
+			"keyVersion":       stringExpression("1"),
+			"nonceCreationTimestamp": map[string]any{
+				"$type":      "proto.sdui.expressions.LongExpression",
+				"expression": map[string]any{"$case": "signedLongValue", "signedLongValue": fmt.Sprintf("$n%d", created)}, "isReactive": false,
+			},
+		},
+	}
+	payload = map[string]any{
+		"passwordEncryptionKeyVersion":             "1",
+		"passwordEncryptionNonce":                  nonce,
+		"passwordEncryptionNonceCreationTimestamp": strconv.FormatInt(created, 10),
+		"passwordEncryptionScheme":                 scheme[:len(scheme)-2] + strings.ToUpper(scheme[len(scheme)-2:]),
+	}
+	return component, payload
+}
+
+func decryptPasswordToken(t *testing.T, privateKey *rsa.PrivateKey, nonce, token []byte) []byte {
+	t.Helper()
+	require.Greater(t, len(token), 256+16)
+	aesKey, err := rsa.DecryptOAEP(sha256.New(), nil, privateKey, token[:256], nil)
+	require.NoError(t, err)
+	require.Len(t, aesKey, 32)
+	block, err := aes.NewCipher(aesKey)
+	require.NoError(t, err)
+	gcm, err := cipher.NewGCM(block)
+	require.NoError(t, err)
+	plaintext, err := gcm.Open(nil, nonce, token[256:], nil)
+	require.NoError(t, err)
+	return plaintext
+}
+
+func TestPasswordLoginEncryptsWithPasswordEncryptionData(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	require.NoError(t, err)
+	nonce := []byte("nonce-12byte")
+	const created = int64(1797266289064)
+	component, payload := passwordEncryptionFixture(base64.StdEncoding.EncodeToString(der), passwordEncryptionSchemeV2, base64.StdEncoding.EncodeToString(nonce), created)
+	assert.Equal(t, "EncryptionScheme_AES_GCM_RSA_2048_OAEP_SHA256_V2", payload["passwordEncryptionScheme"])
+	// The older material stays on the page and must not be used for the password.
+	legacy := &loginEncryption{PublicKey: base64.StdEncoding.EncodeToString(der), Salt: base64.StdEncoding.EncodeToString(make([]byte, 8))}
+	fixture := passwordBootstrapFixtureWith(t, payload, []any{[]any{"$", "$L1", nil, component}}, legacy)
+	const password = " spaces \" and ü🔑 preserved "
+	posts := 0
+	client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			resp := loginBootstrapResponse(t, req)
+			resp.Body = io.NopCloser(strings.NewReader(fixture))
+			return resp, nil
+		}
+		posts++
+		body, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "preserved")
+		var wire struct {
+			States             []struct{ Key, Value string }
+			RequestedArguments struct {
+				States  []struct{ Key, Value string }
+				Payload map[string]any
+			}
+		}
+		require.NoError(t, json.Unmarshal(body, &wire))
+		require.Len(t, wire.States, 4)
+		assert.Equal(t, wire.States, wire.RequestedArguments.States)
+		assert.Equal(t, "alice@example.invalid", wire.States[2].Value)
+		for key, value := range payload {
+			assert.Equal(t, value, wire.RequestedArguments.Payload[key])
+		}
+		token, err := base64.StdEncoding.DecodeString(wire.States[3].Value)
+		require.NoError(t, err)
+		require.Len(t, token, 256+8+len(password)+16)
+		plaintext := decryptPasswordToken(t, privateKey, nonce, token)
+		assert.Equal(t, uint64(created), binary.BigEndian.Uint64(plaintext[:8]))
+		assert.Equal(t, password, string(plaintext[8:]))
+		return loginHTTPResponse(req, 200, loginResponseFixture(t, "/feed/"), http.Header{"Set-Cookie": {"li_at=test-session; Path=/; Secure"}}), nil
+	})})
+	_, err = client.Login(context.Background(), "alice@example.invalid", password)
+	require.NoError(t, err)
+	assert.Equal(t, 1, posts)
+
+	t.Run("v1", func(t *testing.T) {
+		encryption := &passwordEncryption{
+			Scheme: passwordEncryptionSchemeV1, PublicKey: base64.StdEncoding.EncodeToString(der),
+			Nonce: base64.RawURLEncoding.EncodeToString(nonce),
+		}
+		value, err := encryption.encrypt(password)
+		require.NoError(t, err)
+		token, err := base64.RawURLEncoding.DecodeString(value)
+		require.NoError(t, err)
+		assert.Equal(t, password, string(decryptPasswordToken(t, privateKey, nonce, token)))
+	})
+}
+
+func TestPasswordEncryptionDataFailsClosed(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	require.NoError(t, err)
+	publicKey := base64.StdEncoding.EncodeToString(der)
+	nonce := base64.StdEncoding.EncodeToString([]byte("nonce-12byte"))
+	legacy := &loginEncryption{PublicKey: publicKey, Salt: base64.StdEncoding.EncodeToString(make([]byte, 8))}
+	for name, mutate := range map[string]func(component, payload map[string]any) []any{
+		"unknown scheme": func(component, payload map[string]any) []any {
+			object(component["passwordEncryptionData"])["encryptionScheme"] = "EncryptionScheme_AES_GCM_RSA_4096_OAEP_SHA512_v3"
+			payload["passwordEncryptionScheme"] = "EncryptionScheme_AES_GCM_RSA_4096_OAEP_SHA512_V3"
+			return []any{"$", "$L1", nil, component}
+		},
+		"unknown scheme without payload fields": func(component, payload map[string]any) []any {
+			object(component["passwordEncryptionData"])["encryptionScheme"] = "EncryptionScheme_UNKNOWN"
+			clear(payload)
+			return []any{"$", "$L1", nil, component}
+		},
+		"payload scheme without component": func(component, payload map[string]any) []any {
+			return nil
+		},
+		"nonce mismatch": func(component, payload map[string]any) []any {
+			payload["passwordEncryptionNonce"] = base64.StdEncoding.EncodeToString([]byte("other-nonce!"))
+			return []any{"$", "$L1", nil, component}
+		},
+		"missing timestamp": func(component, payload map[string]any) []any {
+			delete(object(component["passwordEncryptionData"]), "nonceCreationTimestamp")
+			delete(payload, "passwordEncryptionNonceCreationTimestamp")
+			return []any{"$", "$L1", nil, component}
+		},
+		"short nonce": func(component, payload map[string]any) []any {
+			short := base64.StdEncoding.EncodeToString([]byte("short"))
+			object(object(object(component["passwordEncryptionData"])["nonce"])["expression"])["stringValue"] = short
+			payload["passwordEncryptionNonce"] = short
+			return []any{"$", "$L1", nil, component}
+		},
+		"non-literal public key": func(component, payload map[string]any) []any {
+			object(object(component["passwordEncryptionData"])["publicKey"])["expression"] = map[string]any{"$case": "stringBinding", "stringBinding": map[string]any{}}
+			return []any{"$", "$L1", nil, component}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			component, payload := passwordEncryptionFixture(publicKey, passwordEncryptionSchemeV2, nonce, 1797266289064)
+			var rows []any
+			if row := mutate(component, payload); row != nil {
+				rows = append(rows, row)
+			}
+			fixture := passwordBootstrapFixtureWith(t, payload, rows, legacy)
+			posts := 0
+			client := NewPasswordLoginClient(&http.Client{Transport: loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet {
+					posts++
+					return nil, errors.New("credentials must not be posted")
+				}
+				resp := loginBootstrapResponse(t, req)
+				resp.Body = io.NopCloser(strings.NewReader(fixture))
+				return resp, nil
+			})})
+			_, err := client.Login(context.Background(), "alice@example.invalid", "secret-password")
+			require.Error(t, err)
+			assert.True(t, IsPasswordLoginError(err, PasswordLoginUnsupported))
+			assert.Zero(t, posts)
+
+			page, err := parsePasswordLoginPage([]byte(fixture))
+			require.NoError(t, err)
+			_, err = page.request("alice@example.invalid", "secret-password")
+			require.ErrorIs(t, err, errUnsupportedLoginEncryption)
+			assert.NotContains(t, err.Error(), "secret-password")
+		})
 	}
 }
 
@@ -643,34 +841,4 @@ func TestCapturedCheckpointCompletion(t *testing.T) {
 	require.NotNil(t, page)
 	_, err = marshalLoginAction(page.Action, []any{}, page.ScreenID)
 	require.NoError(t, err)
-}
-
-func TestPasswordLoginSingleQuotedBootstrap(t *testing.T) {
-	const prefix = "window.__como_rehydration__ = "
-	fixture := passwordBootstrapFixture(t)
-	start := strings.Index(fixture, prefix) + len(prefix)
-	end := strings.Index(fixture, "</script>")
-	var chunks []string
-	require.NoError(t, json.Unmarshal([]byte(fixture[start:end]), &chunks))
-	escaper := strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`, "<", `\x3C`)
-	quoted := make([]string, len(chunks))
-	for i, chunk := range chunks {
-		quoted[i] = "'" + escaper.Replace(chunk) + "'"
-	}
-	body := fixture[:start] + "[ " + strings.Join(quoted, ", ") + " ]" + fixture[end:]
-
-	want, err := parsePasswordLoginPage([]byte(fixture))
-	require.NoError(t, err)
-	got, err := parsePasswordLoginPage([]byte(body))
-	require.NoError(t, err)
-	assert.Equal(t, want.Payload, got.Payload)
-	assert.Equal(t, want.Arguments, got.Arguments)
-
-	parsed, ok := parseJSStringArray(`['a\'b\\c\n\x3Cd\u00e9', "e\"f",]`)
-	require.True(t, ok)
-	assert.Equal(t, []string{"a'b\\c\n<d\u00e9", `e"f`}, parsed)
-	for _, invalid := range []string{``, `[`, `['a`, `['a' 'b']`, `[a]`, `['\x4']`} {
-		_, ok = parseJSStringArray(invalid)
-		assert.False(t, ok, invalid)
-	}
 }

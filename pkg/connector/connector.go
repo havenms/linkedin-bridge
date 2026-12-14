@@ -39,6 +39,7 @@ var _ bridgev2.NetworkConnector = (*LinkedInConnector)(nil)
 var _ bridgev2.TransactionIDGeneratingNetwork = (*LinkedInConnector)(nil)
 
 func (l *LinkedInConnector) Init(bridge *bridgev2.Bridge) {
+	initCapsOnce.Do(initCaps)
 	l.Bridge = bridge
 	// CommSync reads the send status of every message (sendstatus.go). The
 	// matrix connector reads its config at send time, and Init runs before

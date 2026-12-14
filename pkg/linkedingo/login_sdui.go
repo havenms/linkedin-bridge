@@ -32,6 +32,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"golang.org/x/net/html"
 )
@@ -39,7 +41,15 @@ import (
 const (
 	passwordAuthenticationRequest = "com.linkedin.sdui.requests.login.authenticate"
 	passwordChallengeRouteRequest = "com.linkedin.sdui.requests.challenges.routeToChallengeRequest"
+	appChallengeStatusRequest     = "com.linkedin.sdui.requests.challenges.fetchChallengeStatus"
+	appChallengeVerifyRequest     = "com.linkedin.sdui.requests.challenges.verifyChallengeRequest"
+	appChallengeShownRequest      = "com.linkedin.sdui.requests.trustintervention.recordChallengeShownAuditLog"
+	appChallengeScreen            = "com.linkedin.sdui.flagshipnav.trustinterventions.AppChallengeTriggerScreen"
 )
+
+func serverRequestPath(requestID string) string {
+	return "/flagship-web/rsc-action/actions/server-request?sduiid=" + requestID
+}
 
 type loginBinding struct {
 	Key       string `json:"key"`
@@ -48,11 +58,12 @@ type loginBinding struct {
 }
 
 type passwordLoginPage struct {
-	Action     map[string]any
-	Arguments  map[string]any
-	Payload    map[string]any
-	ScreenID   string
-	Encryption *loginEncryption
+	Action             map[string]any
+	Arguments          map[string]any
+	Payload            map[string]any
+	ScreenID           string
+	Encryption         *loginEncryption
+	PasswordEncryption *passwordEncryption
 }
 
 // parsePasswordLoginPage reads the server's React hydration data as data.
@@ -60,6 +71,7 @@ type passwordLoginPage struct {
 func parsePasswordLoginPage(body []byte) (*passwordLoginPage, error) {
 	var page *passwordLoginPage
 	var encryption *loginEncryption
+	passwordEncryptions := make(map[string]*passwordEncryption)
 	err := visitLoginHydration(body, func(_ string, value any) {
 		if page == nil {
 			page = findPasswordAction(value, 0)
@@ -67,6 +79,7 @@ func parsePasswordLoginPage(body []byte) (*passwordLoginPage, error) {
 		if encryption == nil {
 			encryption = findLoginEncryption(value, 0)
 		}
+		findPasswordEncryptions(value, passwordEncryptions, 0)
 	})
 	if err != nil {
 		return nil, err
@@ -75,6 +88,9 @@ func parsePasswordLoginPage(body []byte) (*passwordLoginPage, error) {
 		return nil, errors.New("password authentication action was not found")
 	}
 	page.Encryption = encryption
+	if password, err := page.binding("password"); err == nil {
+		page.PasswordEncryption = passwordEncryptions[password.Key]
+	}
 	return page, nil
 }
 
@@ -108,32 +124,22 @@ func visitLoginHydration(body []byte, visit func(id string, value any)) error {
 			var chunks []string
 			decoder := json.NewDecoder(strings.NewReader(strings.TrimSpace(text[1:])))
 			if decoder.Decode(&chunks) != nil {
-				// LinkedIn also writes the chunks as single-quoted JavaScript string literals, which aren't JSON.
 				var ok bool
 				chunks, ok = parseJSStringArray(strings.TrimSpace(text[1:]))
 				if !ok {
 					return errors.New("unsupported login bootstrap")
 				}
 			}
-			for _, chunk := range chunks {
-				visitFlightRows([]byte(chunk), visit)
-			}
+			visitFlightRows([]byte(strings.Join(chunks, "")), visit)
 			return nil
 		}
 	}
 }
 
 func visitFlightRows(data []byte, visit func(id string, value any)) {
-	for row := range bytes.SplitSeq(data, []byte{'\n'}) {
-		id, data, ok := bytes.Cut(row, []byte{':'})
-		if !ok {
-			continue
-		}
-		var value any
-		if json.Unmarshal(data, &value) != nil {
-			continue // Other Flight row types are not action JSON.
-		}
-		visit(string(id), value)
+	rows, textRows := parseFlightStream(data)
+	for _, row := range rows {
+		visit(row.id, expandCompactActions(row.value, textRows, 0))
 	}
 }
 
@@ -169,10 +175,7 @@ func findCheckpointCompletion(value any, depth int) *passwordLoginPage {
 				args := object(action["requestedArguments"])
 				payload := object(args["payload"])
 				states, hasStates := args["requestedStateKeys"].([]any)
-				validProof := func(key string) bool {
-					value, _ := payload[key].(string)
-					return value != "" && len(value) <= 8192 && !strings.HasPrefix(value, "$")
-				}
+				validProof := func(key string) bool { return validLoginProof(payload, key) }
 				if wrapper["$type"] == "proto.sdui.actions.core.ServerRequest" && action["requestId"] == passwordAuthenticationRequest &&
 					payload["authenticationType"] == "AuthenticationType_UNKNOWN" && hasStates && len(states) == 0 &&
 					validProof("chpToken") && (validProof("vcd") || (validProof("challengeId") && validProof("encryptedRecognizedDeviceFlag"))) {
@@ -190,6 +193,78 @@ func findCheckpointCompletion(value any, depth int) *passwordLoginPage {
 			if page := findCheckpointCompletion(child, depth+1); page != nil {
 				return page
 			}
+		}
+	}
+	return nil
+}
+
+func validLoginProof(payload map[string]any, key string) bool {
+	value, _ := payload[key].(string)
+	return value != "" && len(value) <= 8192 && !strings.HasPrefix(value, "$")
+}
+
+// findServerRequest returns the first ServerRequest action value with the given request ID.
+func findServerRequest(value any, requestID string, depth int) map[string]any {
+	if depth > 100 {
+		return nil
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		if value["requestId"] == requestID && object(value["requestedArguments"]) != nil {
+			return value
+		}
+		for _, child := range value {
+			if action := findServerRequest(child, requestID, depth+1); action != nil {
+				return action
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if action := findServerRequest(child, requestID, depth+1); action != nil {
+				return action
+			}
+		}
+	}
+	return nil
+}
+
+// The password response carries the follow-up authenticate request that LinkedIn's
+// web client sends once the challenge workflow it started reports success.
+func findAppChallengeCompletion(value any, depth int) map[string]any {
+	if depth > 100 {
+		return nil
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		args := object(value["requestedArguments"])
+		payload := object(args["payload"])
+		states, hasStates := args["requestedStateKeys"].([]any)
+		if value["requestId"] == passwordAuthenticationRequest && payload["authenticationType"] == "AuthenticationType_UNKNOWN" &&
+			hasStates && len(states) == 0 && validLoginProof(payload, "chpToken") && validLoginProof(payload, "challengeId") {
+			return value
+		}
+		for _, child := range value {
+			if action := findAppChallengeCompletion(child, depth+1); action != nil {
+				return action
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if action := findAppChallengeCompletion(child, depth+1); action != nil {
+				return action
+			}
+		}
+	}
+	return nil
+}
+
+func findAppChallengeScreen(actions []any) map[string]any {
+	for _, item := range actions {
+		wrapper := object(item)
+		screen := object(object(object(wrapper["value"])["content"])["screen"])
+		flowData := object(object(object(screen["requestedArguments"])["payload"])["flowData"])
+		if wrapper["$type"] == "proto.sdui.actions.core.Navigate" && screen["screenId"] == appChallengeScreen && isInlineText(flowData["challengeId"]) {
+			return screen
 		}
 	}
 	return nil
@@ -251,6 +326,9 @@ func (p *passwordLoginPage) binding(name string) (loginBinding, error) {
 }
 
 func (p *passwordLoginPage) request(identifier, password string) ([]byte, error) {
+	if err := p.PasswordEncryption.checkPayload(p.Payload); err != nil {
+		return nil, err
+	}
 	states := make([]any, 0, 4)
 	for _, field := range []struct{ name, value string }{
 		{"rememberMeOptInCheckboxState", "Checked"},
@@ -262,7 +340,12 @@ func (p *passwordLoginPage) request(identifier, password string) ([]byte, error)
 		if err != nil {
 			return nil, err
 		}
-		if binding.Encrypted {
+		if field.name == "password" && p.PasswordEncryption != nil {
+			field.value, err = p.PasswordEncryption.encrypt(field.value)
+			if err != nil {
+				return nil, err
+			}
+		} else if binding.Encrypted {
 			field.value, err = p.Encryption.encrypt(field.value)
 			if err != nil {
 				return nil, err
@@ -304,9 +387,11 @@ func marshalLoginAction(action map[string]any, states []any, screenID string) ([
 }
 
 type passwordLoginResponse struct {
-	InlineCredentialError bool           `json:"-"`
-	ChallengeRoute        map[string]any `json:"-"`
-	Response              *struct {
+	InlineCredentialError  bool           `json:"-"`
+	ChallengeRoute         map[string]any `json:"-"`
+	AppChallenge           map[string]any `json:"-"`
+	AppChallengeCompletion map[string]any `json:"-"`
+	Response               *struct {
 		Errors           []json.RawMessage `json:"errors"`
 		IsRetryable      bool              `json:"isRetryable"`
 		CompletionAction struct {
@@ -328,13 +413,18 @@ type passwordLoginResponse struct {
 }
 
 func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
-	for line := range bytes.SplitSeq(body, []byte{'\n'}) {
-		id, data, found := bytes.Cut(line, []byte{':'})
-		if !found || string(id) != "0" {
+	rows, textRows := parseFlightStream(body)
+	for _, row := range rows {
+		if row.id != "0" {
 			continue
 		}
+		expanded := expandCompactActions(row.value, textRows, 0)
+		data, err := json.Marshal(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal expanded login response: %w", err)
+		}
 		var result passwordLoginResponse
-		err := json.Unmarshal(data, &result)
+		err = json.Unmarshal(data, &result)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse login response: %w", err)
 		} else if result.Response == nil {
@@ -345,7 +435,7 @@ func parsePasswordLoginResponse(body []byte) (*passwordLoginResponse, error) {
 				result.InlineCredentialError = true
 			}
 		}
-		result.ChallengeRoute = findChallengeRoute(data)
+		result.ChallengeRoute, result.AppChallenge, result.AppChallengeCompletion = findChallengeActions(data)
 		return &result, nil
 	}
 	return nil, errors.New("login response record was not found")
@@ -384,25 +474,28 @@ func isInlineText(value any) bool {
 	return strings.TrimSpace(text) != "" && !strings.HasPrefix(text, "$")
 }
 
-func findChallengeRoute(data []byte) map[string]any {
+func findChallengeActions(data []byte) (route, appScreen, appCompletion map[string]any) {
 	var raw struct {
 		Response struct {
 			CompletionAction struct {
-				Actions []map[string]any `json:"actions"`
+				Actions []any `json:"actions"`
 			} `json:"completionAction"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(data, &raw) != nil {
-		return nil
+		return nil, nil, nil
 	}
-	for _, wrapper := range raw.Response.CompletionAction.Actions {
+	actions := raw.Response.CompletionAction.Actions
+	for _, item := range actions {
+		wrapper := object(item)
 		action := object(wrapper["value"])
 		flowData := object(object(object(action["requestedArguments"])["payload"])["flowData"])
 		if wrapper["$type"] == "proto.sdui.actions.core.ServerRequest" && action["requestId"] == passwordChallengeRouteRequest && isInlineText(flowData["challengeId"]) {
-			return action
+			route = action
+			break
 		}
 	}
-	return nil
+	return route, findAppChallengeScreen(actions), findAppChallengeCompletion(actions, 0)
 }
 
 type loginEncryption struct {
@@ -483,8 +576,6 @@ func (e *loginEncryption) encrypt(value string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(token), nil
 }
 
-// parseJSStringArray parses a JavaScript array literal that only contains string literals,
-// in single or double quotes.
 func parseJSStringArray(src string) ([]string, bool) {
 	src = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(src), ";"))
 	if len(src) < 2 || src[0] != '[' || src[len(src)-1] != ']' {
@@ -497,7 +588,6 @@ func parseJSStringArray(src string) ([]string, bool) {
 			i++
 		}
 		if i == len(src) {
-			// Either an empty array or a trailing comma.
 			return out, true
 		}
 		quote := src[i]
@@ -550,9 +640,21 @@ func parseJSStringArray(src string) ([]string, bool) {
 					return nil, false
 				}
 				i += digits
-				sb.WriteRune(rune(code))
+				r := rune(code)
+				if esc == 'u' && utf16.IsSurrogate(r) && i+6 <= len(src) && src[i] == '\\' && src[i+1] == 'u' {
+					if low, err := strconv.ParseUint(src[i+2:i+6], 16, 32); err == nil {
+						if pair := utf16.DecodeRune(r, rune(low)); pair != unicode.ReplacementChar {
+							r = pair
+							i += 6
+						}
+					}
+				}
+				sb.WriteRune(r)
+			case '\r':
+				if i < len(src) && src[i] == '\n' {
+					i++
+				}
 			case '\n':
-				// Line continuation
 			default:
 				sb.WriteByte(esc)
 			}
