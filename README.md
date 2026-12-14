@@ -104,5 +104,14 @@ code stays under the AGPL-3.0 license of the upstream project.
      calls the route right after a sign-out, so with a cleanup the route
      would always answer `{"delivered": false}`.
 
+6. **Your own messages in a read-only conversation.** Upstream (#162) sets
+   the send level of a conversation with replies disabled to 75, and gives
+   your own member entry level 50. bridgev2 gives that level to your
+   Matrix user and to your own ghost. With no double puppet, your own
+   ghost sends your own messages, so the backfill stopped at your first
+   own message with `M_FORBIDDEN`, and the later messages of that batch
+   did not come through. Now your own ghost gets level 75, and your Matrix
+   user keeps level 50, so the conversation stays read-only for you.
+
 The gateway and the program on the computer are not part of this
 repository.
