@@ -62,6 +62,13 @@ type LinkedInClient struct {
 
 	ackedMessagesLock sync.Mutex
 	ackedMessages     map[linkedingo.URN]time.Time
+
+	// CommSync: the safety net for incoming messages (catchup.go).
+	catchUps         catchUpLoop
+	catchUpLock      sync.Mutex
+	incoming         incomingHealth
+	outsideInboxLock sync.Mutex
+	outsideInbox     map[linkedingo.URN]bool
 }
 
 var (
@@ -96,11 +103,12 @@ func NewLinkedInClient(ctx context.Context, lc *LinkedInConnector, login *bridge
 		linkedingo.Handlers{
 			Heartbeat: func(ctx context.Context) {
 				if login.BridgeState.GetPrevUnsent().StateEvent != status.StateConnected {
-					login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+					login.BridgeState.Send(client.connectedState())
 				}
 			},
 			ClientConnection: func(ctx context.Context, conn *linkedingo.ClientConnection) {
-				login.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+				client.incoming.streamUp(time.Now())
+				login.BridgeState.Send(client.connectedState())
 
 				if client.sessID != conn.SessID {
 					zerolog.Ctx(ctx).Debug().
@@ -110,13 +118,17 @@ func NewLinkedInClient(ctx context.Context, lc *LinkedInConnector, login *bridge
 					go client.syncConversations(ctx)
 					go client.syncBlockedUsers(ctx)
 					client.sessID = conn.SessID
-				} else {
-					client.getConversationsBySyncToken(ctx)
 				}
+				// CommSync: the catch-up runs in its own loop, so the stream
+				// reader never waits on it.
+				client.catchUps.kickNow(catchUpReasonReconnect)
 			},
-			TransientDisconnect: client.onTransientDisconnect,
-			BadCredentials:      client.onBadCredentials,
-			DecoratedEvent:      client.onDecoratedEvent,
+			TransientDisconnect: func(ctx context.Context, err error) {
+				client.incoming.streamDown()
+				client.onTransientDisconnect(ctx, err)
+			},
+			BadCredentials: client.onBadCredentials,
+			DecoratedEvent: client.onDecoratedEvent,
 			ConversationsSyncToken: func(ctx context.Context, syncToken string) {
 				meta.ConversationsSyncToken = syncToken
 				err := login.Save(ctx)
@@ -181,10 +193,15 @@ func (l *LinkedInClient) Connect(ctx context.Context) {
 			Message:    "Failed to connect to the realtime stream",
 			Info:       map[string]any{"go_error": err.Error()},
 		})
+		return
 	}
+	// CommSync: the safety net for incoming messages (catchup.go).
+	l.catchUps.start(ctx, catchUpEvery, catchUpRetry, l.catchUp)
 }
 
 func (l *LinkedInClient) Disconnect() {
+	// CommSync: stop the catch-up loop first, so it starts no request.
+	l.catchUps.stop()
 	l.client.RealtimeDisconnect()
 }
 

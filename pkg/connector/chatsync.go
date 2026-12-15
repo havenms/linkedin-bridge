@@ -363,17 +363,27 @@ func (l *LinkedInClient) getConversationsPage(ctx context.Context, log zerolog.L
 	}
 }
 
-func (l *LinkedInClient) getConversationsBySyncToken(ctx context.Context) {
+// getConversationsBySyncToken returns the conversations that it handled.
+// CommSync: one catch-up at a time, so two callers never use the same sync
+// token, and the catch-up loop reads the conversations too.
+func (l *LinkedInClient) getConversationsBySyncToken(ctx context.Context) ([]linkedingo.Conversation, error) {
+	l.catchUpLock.Lock()
+	defer l.catchUpLock.Unlock()
 	convs, err := l.client.GetConversationsBySyncToken(ctx)
 	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("failed to get conversations by sync token")
-		return
+		// CommSync: an offline computer is no error of the bridge. The link
+		// transport logs it already.
+		if !isNotSentLinkError(err) {
+			zerolog.Ctx(ctx).Err(err).Msg("failed to get conversations by sync token")
+		}
+		return nil, err
 	}
 	if convs == nil {
-		return
+		return nil, nil
 	}
 	l.handleConversations(ctx, convs.Elements, new(int), nil)
 	for _, item := range convs.Metadata.DeletedURNs {
 		l.deleteURN(ctx, item.Conversation.EntityURN)
 	}
+	return convs.Elements, nil
 }

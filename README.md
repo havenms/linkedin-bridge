@@ -118,5 +118,26 @@ code stays under the AGPL-3.0 license of the upstream project.
    did not come through. Now your own ghost gets level 75, and your Matrix
    user keeps level 50, so the conversation stays read-only for you.
 
+7. **A safety net for incoming messages** (`pkg/connector/catchup.go`).
+   Upstream asks LinkedIn for changed conversations only on Connect and on
+   each reconnect of the realtime stream. A catch-up also backfills a
+   conversation only when its newest message is new. So a reply that the
+   stream missed was lost for good when a later message of your own got
+   into the database first.
+   - One loop for each login runs the catch-up every 5 minutes, and at once
+     on each reconnect of the stream. After a failure it tries again after
+     30 s, and the wait doubles up to 5 minutes.
+   - Each catch-up reads the 20 newest messages of each changed
+     conversation, and brings each message that the database does not
+     hold. The first catch-up after Connect also reads the conversations
+     with a message in the last 30 days (at most 25).
+   - A message that this repair brings, and that is older than 6 hours,
+     carries `com.commsync.history: true` in its content.
+   - When the repair brings a message that the stream had to deliver, the
+     bridge logs a warning, and the bridge state of the login carries
+     `com.commsync.incoming` with `missed_by_stream` and `last_missed_at`.
+   - A changed conversation that is not in the inbox gets one warning in the
+     log, because the sync leaves it out.
+
 The gateway and the program on the computer are not part of this
 repository.
