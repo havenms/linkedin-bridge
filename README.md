@@ -130,7 +130,9 @@ code stays under the AGPL-3.0 license of the upstream project.
    - Each catch-up reads the 20 newest messages of each changed
      conversation, and brings each message that the database does not
      hold. The first catch-up after Connect also reads the conversations
-     with a message in the last 30 days (at most 25).
+     with a message in the last 30 days (at most 25). Every later run
+     does this too, until one run of it succeeds, so a computer that is
+     asleep when the bridge starts does not lose it.
    - A message that this repair brings, and that is older than 6 hours,
      carries `com.commsync.history: true` in its content.
    - When the repair brings a message that the stream had to deliver, the

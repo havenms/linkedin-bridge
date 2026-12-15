@@ -59,6 +59,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -107,7 +108,9 @@ const (
 // catchUpLoop runs one function again and again: at once after start, then
 // after every, after retry when the last run failed, and at once on a kick.
 // Only one run is in flight at a time. Kicks while a run is in flight fold
-// into one.
+// into one. Every run has the reason catchUpReasonConnect until a run with
+// that reason succeeds, so the wide sweep of the first run is never lost to
+// a failure (for example, the computer is asleep when the bridge starts).
 type catchUpLoop struct {
 	mu      sync.Mutex
 	stopped bool
@@ -132,14 +135,23 @@ func (c *catchUpLoop) start(ctx context.Context, every, retry time.Duration, run
 	go func() {
 		defer close(done)
 		reason := catchUpReasonConnect
+		connectDone := false
 		failures := 0
 		for {
+			if !connectDone {
+				reason = catchUpReasonConnect
+			}
 			wait := every
-			if err := run(ctx, reason); err != nil && ctx.Err() == nil {
+			err := run(ctx, reason)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
 				wait = retryWait(retry, every, failures)
 				failures++
 			} else {
 				failures = 0
+				connectDone = connectDone || reason == catchUpReasonConnect
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -305,10 +317,15 @@ func isNotSentLinkError(err error) bool {
 	return ok && !linkErr.MaybeSent()
 }
 
-// catchUp is one run of the safety net.
+// errCatchUpNotLoggedIn ends a run before any request. It is an error, so
+// the loop tries again and keeps the reason of the run.
+var errCatchUpNotLoggedIn = errors.New("the login has no session yet")
+
+// catchUp is one run of the safety net. It returns nil only when it read
+// every conversation that the reason asks for, or logged why it could not.
 func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	if !l.IsLoggedIn() {
-		return nil
+		return errCatchUpNotLoggedIn
 	}
 	log := zerolog.Ctx(ctx).With().Str("action", "commsync_catch_up").Str("reason", reason).Logger()
 	ctx = log.WithContext(ctx)

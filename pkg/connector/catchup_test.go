@@ -155,6 +155,41 @@ func TestCatchUpLoopRetriesSoonerAfterAFailure(t *testing.T) {
 	require.Eventually(t, func() bool { return len(rec.got()) >= 3 }, 2*time.Second, 5*time.Millisecond)
 }
 
+func TestCatchUpLoopRunsTheConnectSweepOnTheFirstSuccessfulRunAfterFailures(t *testing.T) {
+	var mu sync.Mutex
+	var reasons []string
+	run := func(ctx context.Context, reason string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		reasons = append(reasons, reason)
+		if len(reasons) <= 3 {
+			return errors.New("device offline")
+		}
+		return nil
+	}
+	got := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), reasons...)
+	}
+	var loop catchUpLoop
+	loop.start(context.Background(), time.Hour, 10*time.Millisecond, run)
+	defer loop.stop()
+
+	// A reconnect while the first runs fail keeps the connect reason.
+	require.Eventually(t, func() bool { return len(got()) >= 1 }, time.Second, time.Millisecond)
+	loop.kickNow(catchUpReasonReconnect)
+	require.Eventually(t, func() bool { return len(got()) >= 4 }, 2*time.Second, time.Millisecond)
+	assert.Equal(t, []string{
+		catchUpReasonConnect, catchUpReasonConnect, catchUpReasonConnect, catchUpReasonConnect,
+	}, got()[:4], "the fourth run is the first success, and it still sweeps")
+
+	// After the sweep succeeded, a kick has its own reason.
+	loop.kickNow(catchUpReasonReconnect)
+	require.Eventually(t, func() bool { return len(got()) >= 5 }, time.Second, time.Millisecond)
+	assert.Equal(t, catchUpReasonReconnect, got()[4])
+}
+
 func TestRetryWaitDoublesUpToThePeriod(t *testing.T) {
 	assert.Equal(t, 30*time.Second, retryWait(catchUpRetry, catchUpEvery, 0))
 	assert.Equal(t, time.Minute, retryWait(catchUpRetry, catchUpEvery, 1))
