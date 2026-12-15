@@ -56,6 +56,11 @@ code stays under the AGPL-3.0 license of the upstream project.
    with two headers: `X-Link-Login` (the credential of the login) and
    `X-Link-Url` (the LinkedIn URL). A program on the person's own computer
    makes the HTTPS request, so the traffic leaves from that computer.
+   - The transport is the shared Go module
+     [`github.com/havenms/bridge-linktransport`](https://github.com/havenms/bridge-linktransport)
+     (AGPL-3.0), which every CommSync bridge uses.
+     `pkg/linkedingo/linktransport.go` keeps the names that the bridge
+     calls.
    - Set the gateway in `network.link_gateway_url`. When it is empty, every
      LinkedIn request fails. The bridge has no direct path to LinkedIn.
      Plain `http://` is for a loopback address only.
