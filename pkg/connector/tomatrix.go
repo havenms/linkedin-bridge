@@ -160,6 +160,13 @@ func (l *LinkedInClient) convertToMatrix(ctx context.Context, portal *bridgev2.P
 			Msg("Message conversion resulted in empty parts")
 	}
 
+	// CommSync: an edited message keeps the hash of its body, so a later
+	// catch-up can tell whether the room shows the current edit.
+	if msg.MessageBodyRenderFormat == linkedingo.MessageBodyRenderFormatEdited {
+		if err := stampEditHash(&cm, msg); err != nil {
+			return nil, err
+		}
+	}
 	return &cm, nil
 }
 
@@ -284,6 +291,23 @@ func (l *LinkedInClient) convertUnbridgedEditToMatrix(ctx context.Context, porta
 	}
 	zerolog.Ctx(ctx).Debug().Msg("Edit target was never bridged, bridging edited message as a new message")
 	return converted, nil
+}
+
+// stampEditHash puts the edit hash of msg in the metadata of every part.
+func stampEditHash(cm *bridgev2.ConvertedMessage, msg linkedingo.Message) error {
+	editHash, err := getEditHash(msg)
+	if err != nil {
+		return err
+	}
+	for _, part := range cm.Parts {
+		meta, ok := part.DBMetadata.(*MessageMetadata)
+		if !ok || meta == nil {
+			meta = &MessageMetadata{}
+			part.DBMetadata = meta
+		}
+		meta.EditHash = editHash
+	}
+	return nil
 }
 
 func getEditHash(msg linkedingo.Message) ([]byte, error) {

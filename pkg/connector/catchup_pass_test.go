@@ -97,10 +97,27 @@ type fakeLinkedIn struct {
 	forgetBefore time.Time
 	// crash runs before each call; it can cancel the pass.
 	crash func(call int)
+	// cats holds the categories of a conversation; the default is the
+	// primary inbox.
+	cats map[string][]string
+	// refuse holds the lists that answer 400.
+	refuse map[string]bool
+	// reactors holds the reactors of each emoji of each message.
+	reactorsOf map[networkid.MessageID]map[string][]networkid.UserID
+	// noReactors makes the next reactor reads return nobody.
+	noReactors int
+	// partialReactors makes reactor reads leave out the last reactor.
+	partialReactors bool
+	listCalls       map[string]int
+	reactorCalls    int
 }
 
 func newFakeLinkedIn(clock *fakeClock) *fakeLinkedIn {
-	return &fakeLinkedIn{clock: clock, convs: map[string][]linkedingo.Message{}, urns: map[string]linkedingo.URN{}, msgCalls: map[string]int{}}
+	return &fakeLinkedIn{
+		clock: clock, convs: map[string][]linkedingo.Message{}, urns: map[string]linkedingo.URN{}, msgCalls: map[string]int{},
+		cats: map[string][]string{}, refuse: map[string]bool{}, listCalls: map[string]int{},
+		reactorsOf: map[networkid.MessageID]map[string][]networkid.UserID{},
+	}
 }
 
 // add puts a message in conversation c at the time, and returns it.
@@ -119,6 +136,55 @@ func (f *fakeLinkedIn) add(c int, at time.Time) linkedingo.Message {
 	sort.SliceStable(list, func(i, j int) bool { return list[i].DeliveredAt.Before(list[j].DeliveredAt.Time) })
 	f.convs[urn.String()] = list
 	return msg
+}
+
+// change finds a message and changes it, as an edit, an unsend, or a
+// reaction on LinkedIn does.
+func (f *fakeLinkedIn) change(id networkid.MessageID, fn func(*linkedingo.Message)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, list := range f.convs {
+		for i := range list {
+			if list[i].MessageID() == id {
+				fn(&list[i])
+				return
+			}
+		}
+	}
+	panic("no such message")
+}
+
+func (f *fakeLinkedIn) edit(id networkid.MessageID, text string) {
+	f.change(id, func(m *linkedingo.Message) {
+		m.MessageBodyRenderFormat = linkedingo.MessageBodyRenderFormatEdited
+		m.Body.Text = text
+	})
+}
+
+func (f *fakeLinkedIn) unsend(id networkid.MessageID) {
+	f.change(id, func(m *linkedingo.Message) {
+		m.MessageBodyRenderFormat = linkedingo.MessageBodyRenderFormatRecalled
+		m.Body.Text = ""
+	})
+}
+
+// setReactors sets the reactors of one emoji, and the summary that LinkedIn
+// shows for them.
+func (f *fakeLinkedIn) setReactors(id networkid.MessageID, emoji string, who ...networkid.UserID) {
+	f.change(id, func(m *linkedingo.Message) {
+		m.ReactionSummaries = slices.DeleteFunc(m.ReactionSummaries, func(s linkedingo.ReactionSummary) bool { return s.Emoji == emoji })
+		if len(who) > 0 {
+			m.ReactionSummaries = append(m.ReactionSummaries, linkedingo.ReactionSummary{
+				Emoji: emoji, Count: len(who), ViewerReacted: slices.Contains(who, "ME"),
+			})
+		}
+	})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reactorsOf[id] == nil {
+		f.reactorsOf[id] = map[string][]networkid.UserID{}
+	}
+	f.reactorsOf[id][emoji] = slices.Clone(who)
 }
 
 func (f *fakeLinkedIn) call(ctx context.Context) error {
@@ -155,24 +221,40 @@ func (f *fakeLinkedIn) visible(id string, now time.Time) []linkedingo.Message {
 	return out
 }
 
-func (f *fakeLinkedIn) conversations(ctx context.Context, cursor string) ([]linkedingo.Conversation, string, error) {
+// conversation returns a conversation as LinkedIn shows it now.
+func (f *fakeLinkedIn) conversation(id string, now time.Time) (linkedingo.Conversation, bool) {
+	vis := f.visible(id, now)
+	if len(vis) == 0 {
+		return linkedingo.Conversation{}, false
+	}
+	cats := f.cats[id]
+	if cats == nil {
+		cats = []string{"INBOX", "PRIMARY_INBOX"}
+	}
+	return linkedingo.Conversation{
+		EntityURN:      f.urns[id],
+		LastActivityAt: vis[len(vis)-1].DeliveredAt,
+		Categories:     cats,
+	}, true
+}
+
+func (f *fakeLinkedIn) conversations(ctx context.Context, category, cursor string) ([]linkedingo.Conversation, string, error) {
 	if err := f.call(ctx); err != nil {
 		return nil, "", err
 	}
 	now := f.clock.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls[category]++
+	if f.refuse[category] {
+		return nil, "", &linkedingo.ResponseError{StatusCode: 400}
+	}
 	var all []linkedingo.Conversation
-	for id, urn := range f.urns {
-		vis := f.visible(id, now)
-		if len(vis) == 0 {
-			continue
+	for id := range f.urns {
+		conv, ok := f.conversation(id, now)
+		if ok && slices.Contains(conv.Categories, category) {
+			all = append(all, conv)
 		}
-		all = append(all, linkedingo.Conversation{
-			EntityURN:      urn,
-			LastActivityAt: vis[len(vis)-1].DeliveredAt,
-			Categories:     []string{"INBOX", "PRIMARY_INBOX"},
-		})
 	}
 	sort.Slice(all, func(i, j int) bool {
 		if !all[i].LastActivityAt.Equal(all[j].LastActivityAt.Time) {
@@ -213,6 +295,24 @@ func (f *fakeLinkedIn) messagesBefore(ctx context.Context, conv linkedingo.URN, 
 	return out, nil
 }
 
+func (f *fakeLinkedIn) reactors(ctx context.Context, msg linkedingo.URN, emoji string) ([]networkid.UserID, error) {
+	if err := f.call(ctx); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reactorCalls++
+	if f.noReactors > 0 {
+		f.noReactors--
+		return nil, nil
+	}
+	who := slices.Clone(f.reactorsOf[linkedingo.Message{EntityURN: msg}.MessageID()][emoji])
+	if f.partialReactors && len(who) > 1 {
+		who = who[:len(who)-1]
+	}
+	return who, nil
+}
+
 // fakeBridge is the database of the bridge, its rooms, and its queue.
 type fakeBridge struct {
 	mu       sync.Mutex
@@ -233,6 +333,16 @@ type fakeBridge struct {
 	lost       int
 	// dead drops every save, like a process that was killed.
 	dead bool
+	// text holds the body that the room shows for each message.
+	text map[networkid.MessageID]string
+	// reactions holds the reactions in the room.
+	reactions map[networkid.MessageID]map[string][]networkid.UserID
+	edits     int
+	removes   int
+	reacts    int
+	// queue tracks the events in flight, so a test can wait for an event
+	// that a crashed run left behind before it reads the database.
+	queue sync.WaitGroup
 }
 
 func newFakeBridge(li *fakeLinkedIn, clock *fakeClock) *fakeBridge {
@@ -244,12 +354,22 @@ func newFakeBridge(li *fakeLinkedIn, clock *fakeClock) *fakeBridge {
 		history:  map[networkid.MessageID]bool{},
 		acked:    map[networkid.MessageID]bool{},
 		backfill: 5,
+
+		text:      map[networkid.MessageID]string{},
+		reactions: map[networkid.MessageID]map[string][]networkid.UserID{},
 	}
 }
 
 func (b *fakeBridge) store(msg linkedingo.Message) {
 	b.inserts[msg.MessageID()]++
 	b.db[msg.MessageID()] = msg.DeliveredAt.Time
+	b.text[msg.MessageID()] = msg.Body.Text
+	for _, s := range msg.ReactionSummaries {
+		if b.reactions[msg.MessageID()] == nil {
+			b.reactions[msg.MessageID()] = map[string][]networkid.UserID{}
+		}
+		b.reactions[msg.MessageID()][s.Emoji] = slices.Clone(b.li.reactorsOf[msg.MessageID()][s.Emoji])
+	}
 }
 
 // syncUpTo puts every message up to the time in the database, as a bridge
@@ -304,18 +424,79 @@ func (b *fakeBridge) open(_ context.Context, conv linkedingo.Conversation) (bool
 	return true, nil
 }
 
-func (b *fakeBridge) known(_ context.Context, _ networkid.PortalKey, msg linkedingo.Message) (bool, error) {
+func (b *fakeBridge) held(_ context.Context, _ networkid.PortalKey, msg linkedingo.Message) (heldMessage, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, ok := b.db[msg.MessageID()]
-	return ok, nil
+	if _, ok := b.db[msg.MessageID()]; !ok {
+		return heldMessage{}, nil
+	}
+	held := heldMessage{Known: true}
+	held.Stale = msg.MessageBodyRenderFormat == linkedingo.MessageBodyRenderFormatEdited && b.text[msg.MessageID()] != msg.Body.Text
+	for emoji, who := range b.reactions[msg.MessageID()] {
+		if len(who) > 0 {
+			if held.Reactions == nil {
+				held.Reactions = map[string][]networkid.UserID{}
+			}
+			held.Reactions[emoji] = slices.Clone(who)
+		}
+	}
+	return held, nil
+}
+
+// later runs fn in the background, like the bridge queue, unless the pass
+// ended first.
+func (b *fakeBridge) later(ctx context.Context, fn func()) <-chan struct{} {
+	done := make(chan struct{})
+	b.queue.Add(1)
+	go func() {
+		defer b.queue.Done()
+		defer close(done)
+		if ctx.Err() != nil {
+			return
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		fn()
+	}()
+	return done
+}
+
+func (b *fakeBridge) edit(ctx context.Context, _ networkid.PortalKey, msg linkedingo.Message) <-chan struct{} {
+	return b.later(ctx, func() {
+		b.edits++
+		b.text[msg.MessageID()] = msg.Body.Text
+	})
+}
+
+func (b *fakeBridge) remove(ctx context.Context, _ networkid.PortalKey, msg linkedingo.Message) <-chan struct{} {
+	return b.later(ctx, func() {
+		b.removes++
+		delete(b.db, msg.MessageID())
+		delete(b.reactions, msg.MessageID())
+	})
+}
+
+func (b *fakeBridge) react(ctx context.Context, _ networkid.PortalKey, msg linkedingo.Message, emoji string, sender networkid.UserID, add bool) <-chan struct{} {
+	return b.later(ctx, func() {
+		b.reacts++
+		if b.reactions[msg.MessageID()] == nil {
+			b.reactions[msg.MessageID()] = map[string][]networkid.UserID{}
+		}
+		who := slices.DeleteFunc(b.reactions[msg.MessageID()][emoji], func(u networkid.UserID) bool { return u == sender })
+		if add {
+			who = append(who, sender)
+		}
+		b.reactions[msg.MessageID()][emoji] = who
+	})
 }
 
 // deliver handles the message in the background, like the bridge queue. A
 // message whose pass ended (a crash) before it was handled is lost.
 func (b *fakeBridge) deliver(ctx context.Context, _ networkid.PortalKey, msg linkedingo.Message, history bool) <-chan struct{} {
 	done := make(chan struct{})
+	b.queue.Add(1)
 	go func() {
+		defer b.queue.Done()
 		defer close(done)
 		if ctx.Err() != nil {
 			return
@@ -363,7 +544,7 @@ func (b *fakeBridge) restart() catchUpState {
 
 func newPass(li *fakeLinkedIn, b *fakeBridge, clock *fakeClock) *catchUpPass {
 	truncated := false
-	return &catchUpPass{platform: li, bridge: b, clock: clock, log: zerolog.Nop(), failures: map[string]int{}, truncated: &truncated}
+	return &catchUpPass{platform: li, bridge: b, clock: clock, log: zerolog.Nop(), failures: map[string]int{}, truncated: &truncated, self: "ME"}
 }
 
 // catchUpUntilDone runs passes like the loop does, until one completes. Each
@@ -377,10 +558,11 @@ func catchUpUntilDone(t *testing.T, li *fakeLinkedIn, b *fakeBridge, clock *fake
 		}
 		state := b.restart()
 		ctx, cancel := context.WithCancel(context.Background())
-		res, err := pass.run(ctx, &state)
+		res, err := pass.run(ctx, &state, nil)
 		cancel()
 		if err == nil {
 			require.True(t, res.Complete)
+			b.queue.Wait()
 			return b.restart()
 		}
 		clock.advance(catchUpRetry)
@@ -531,7 +713,7 @@ func TestCatchUpSurvivesACrashEveryFewRequests(t *testing.T) {
 		b.mu.Unlock()
 		// A restart forgets the in-memory counts, like a new process.
 		pass := newPass(li, b, clock)
-		res, err := pass.run(ctx, &state)
+		res, err := pass.run(ctx, &state, nil)
 		cancel()
 		li.mu.Lock()
 		calls = li.calls
@@ -544,6 +726,7 @@ func TestCatchUpSurvivesACrashEveryFewRequests(t *testing.T) {
 		clock.advance(time.Minute)
 	}
 	require.Less(t, runs, 500, "the catch-up never finished")
+	b.queue.Wait()
 	require.Greater(t, b.lost, 10, "the test lost queued messages")
 	state := b.restart()
 	assert.Nil(t, state.Pass)
@@ -575,7 +758,7 @@ func TestCatchUpThroughABridgeRestartWhileTheComputerIsOffline(t *testing.T) {
 	// and stops at once.
 	state := b.restart()
 	pass := newPass(li, b, clock)
-	_, err := pass.run(context.Background(), &state)
+	_, err := pass.run(context.Background(), &state, nil)
 	require.True(t, isNotSentLinkError(err))
 	saved := b.restart()
 	require.NotNil(t, saved.Pass, "the pass in progress is saved")
@@ -586,7 +769,7 @@ func TestCatchUpThroughABridgeRestartWhileTheComputerIsOffline(t *testing.T) {
 	for range 2 {
 		clock.advance(7 * 24 * time.Hour)
 		state = b.restart()
-		_, err = newPass(li, b, clock).run(context.Background(), &state)
+		_, err = newPass(li, b, clock).run(context.Background(), &state, nil)
 		require.True(t, isNotSentLinkError(err))
 		assert.Equal(t, firstStart, b.restart().Pass.Start)
 	}
@@ -659,7 +842,7 @@ func TestCatchUpSkipsAMessageTheStreamJustDelivered(t *testing.T) {
 	b.acked[m.MessageID()] = true
 	pass := newPass(li, b, clock)
 	state := b.restart()
-	_, err := pass.run(context.Background(), &state)
+	_, err := pass.run(context.Background(), &state, nil)
 	require.NoError(t, err)
 	assert.NotContains(t, b.db, m.MessageID(), "the room still works on it")
 }
@@ -682,12 +865,12 @@ func TestCatchUpGoesOnWithoutAConversationThatAlwaysFails(t *testing.T) {
 	pass := newPass(li, b, clock)
 	for run := 1; run < catchUpGiveUp; run++ {
 		state := b.restart()
-		_, err := pass.run(context.Background(), &state)
+		_, err := pass.run(context.Background(), &state, nil)
 		require.ErrorIs(t, err, errCatchUpIncomplete)
 		assert.Equal(t, catchUpT0, b.restart().Watermark.Time, "the watermark waits")
 	}
 	state := b.restart()
-	res, err := pass.run(context.Background(), &state)
+	res, err := pass.run(context.Background(), &state, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, res.Skipped)
 	assert.True(t, state.Watermark.After(catchUpT0))
@@ -709,7 +892,7 @@ func TestCatchUpLogsOnceThatLinkedInForgotOldHistory(t *testing.T) {
 	clock.advance(time.Hour)
 	pass := newPass(li, b, clock)
 	state := b.restart()
-	_, err := pass.run(context.Background(), &state)
+	_, err := pass.run(context.Background(), &state, nil)
 	require.NoError(t, err)
 	assert.True(t, *pass.truncated)
 }
@@ -786,4 +969,154 @@ func TestCatchUpLoopUnderEveryTriggerAtOnce(t *testing.T) {
 	wg.Wait()
 	loop.stop()
 	assert.NotEmpty(t, rec.got())
+}
+
+// A conversation in each folder: the primary inbox, Other, a message
+// request, the archive, a folder that only the delta shows, and spam.
+func TestCatchUpReadsEveryFolder(t *testing.T) {
+	clock := &fakeClock{now: catchUpT0}
+	li := newFakeLinkedIn(clock)
+	b := newFakeBridge(li, clock)
+	b.saved = catchUpState{Watermark: jsontime.UM(catchUpT0)}
+	b.backfill = 0
+	folders := map[int][]string{
+		0: {"INBOX", "PRIMARY_INBOX"},
+		1: {"INBOX", "SECONDARY_INBOX"},
+		2: {"INBOX"}, // a message request
+		3: {"ARCHIVE"},
+		4: {"SOMETHING_NEW"},
+		5: {"SPAM"},
+	}
+	clock.advance(time.Hour)
+	var want []linkedingo.Message
+	for c, cats := range folders {
+		li.cats[convURN(c).String()] = cats
+		for k := range 3 {
+			m := li.add(c, catchUpT0.Add(time.Duration(10+k)*time.Minute))
+			if c != 5 {
+				want = append(want, m)
+			}
+		}
+	}
+	li.mu.Lock()
+	delta, _ := li.conversation(convURN(4).String(), clock.Now())
+	li.mu.Unlock()
+
+	pass := newPass(li, b, clock)
+	state := b.restart()
+	res, err := pass.run(context.Background(), &state, []linkedingo.Conversation{delta})
+	require.NoError(t, err)
+	require.True(t, res.Complete)
+	for _, m := range want {
+		assert.Equal(t, 1, b.inserts[m.MessageID()], "message %s", m.EntityURN)
+	}
+	assert.Zero(t, li.msgCalls[convURN(5).String()], "spam is never read")
+	assert.Equal(t, 5, res.Conversations, "a conversation in two lists is read once")
+	for _, c := range catchUpCategories {
+		assert.Equal(t, 1, li.listCalls[c], "list %s", c)
+	}
+}
+
+func TestCatchUpSkipsAListThatLinkedInRefuses(t *testing.T) {
+	clock := &fakeClock{now: catchUpT0}
+	li := newFakeLinkedIn(clock)
+	b := newFakeBridge(li, clock)
+	b.saved = catchUpState{Watermark: jsontime.UM(catchUpT0)}
+	clock.advance(time.Hour)
+	m := li.add(0, catchUpT0.Add(10*time.Minute))
+	li.refuse["SECONDARY_INBOX"] = true
+
+	pass := newPass(li, b, clock)
+	for range 2 {
+		state := b.restart()
+		_, err := pass.run(context.Background(), &state, nil)
+		require.NoError(t, err)
+		clock.advance(catchUpEvery)
+	}
+	assert.Contains(t, b.db, m.MessageID())
+	assert.Equal(t, 1, li.listCalls["SECONDARY_INBOX"], "a refused list is asked for once")
+
+	// The primary inbox must answer.
+	li.refuse[catchUpMainCategory] = true
+	state := b.restart()
+	_, err := newPass(li, b, clock).run(context.Background(), &state, nil)
+	require.Error(t, err)
+	assert.NotNil(t, b.restart().Pass, "the pass waits for the next run")
+}
+
+// While the computer was offline, a message was edited, one was unsent, one
+// got reactions, and one lost its reaction.
+func TestCatchUpRepairsEditsUnsendsAndReactions(t *testing.T) {
+	clock := &fakeClock{now: catchUpT0}
+	li := newFakeLinkedIn(clock)
+	b := newFakeBridge(li, clock)
+	var m []linkedingo.Message
+	for k := range 4 {
+		m = append(m, li.add(0, catchUpT0.Add(-time.Duration(4-k)*time.Minute)))
+	}
+	li.setReactors(m[3].MessageID(), "👍", "B")
+	b.syncUpTo(catchUpT0)
+	b.saved = catchUpState{Watermark: jsontime.UM(catchUpT0)}
+	require.Equal(t, []networkid.UserID{"B"}, b.reactions[m[3].MessageID()]["👍"])
+
+	clock.advance(time.Hour)
+	li.edit(m[0].MessageID(), "the new text")
+	li.unsend(m[1].MessageID())
+	li.setReactors(m[2].MessageID(), "❤️", "A", "ME")
+	li.setReactors(m[3].MessageID(), "👍")
+	li.add(0, catchUpT0.Add(10*time.Minute)) // activity after the watermark
+
+	pass := newPass(li, b, clock)
+	state := b.restart()
+	res, err := pass.run(context.Background(), &state, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "the new text", b.text[m[0].MessageID()])
+	assert.NotContains(t, b.db, m[1].MessageID(), "the unsent message is gone")
+	assert.ElementsMatch(t, []networkid.UserID{"A", "ME"}, b.reactions[m[2].MessageID()]["❤️"])
+	assert.Empty(t, b.reactions[m[3].MessageID()]["👍"])
+	assert.Equal(t, 1, res.Edited)
+	assert.Equal(t, 1, res.Removed)
+	assert.Equal(t, 3, res.Reactions)
+	assert.Equal(t, 1, li.reactorCalls, "the reactors are read only for an emoji that changed and still has reactors")
+
+	// A second pass finds nothing to change.
+	clock.advance(catchUpEvery)
+	li.add(0, clock.Now().Add(-time.Minute))
+	reads := li.msgCalls[convURN(0).String()]
+	state = b.restart()
+	res, err = pass.run(context.Background(), &state, nil)
+	require.NoError(t, err)
+	assert.Greater(t, li.msgCalls[convURN(0).String()], reads, "the second pass read the conversation")
+	assert.Zero(t, res.Edited+res.Removed+res.Reactions)
+	assert.Equal(t, 1, b.edits)
+	assert.Equal(t, 1, b.removes)
+}
+
+func TestCatchUpRemovesNoReactionThatLinkedInMayStillCount(t *testing.T) {
+	clock := &fakeClock{now: catchUpT0}
+	li := newFakeLinkedIn(clock)
+	b := newFakeBridge(li, clock)
+	target := li.add(0, catchUpT0.Add(-time.Minute))
+	li.setReactors(target.MessageID(), "👍", "A")
+	b.syncUpTo(catchUpT0)
+	b.saved = catchUpState{Watermark: jsontime.UM(catchUpT0)}
+
+	clock.advance(time.Hour)
+	li.setReactors(target.MessageID(), "👍", "B", "C", "D")
+	li.add(0, catchUpT0.Add(10*time.Minute))
+
+	// LinkedIn names nobody: the conversation waits for the next pass.
+	li.noReactors = 1
+	pass := newPass(li, b, clock)
+	state := b.restart()
+	_, err := pass.run(context.Background(), &state, nil)
+	require.ErrorIs(t, err, errCatchUpIncomplete)
+	assert.Equal(t, []networkid.UserID{"A"}, b.reactions[target.MessageID()]["👍"], "nothing changed on an empty answer")
+
+	// LinkedIn names fewer than it counts: the pass only adds.
+	li.partialReactors = true
+	state = b.restart()
+	_, err = pass.run(context.Background(), &state, nil)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []networkid.UserID{"A", "B", "C"}, b.reactions[target.MessageID()]["👍"])
 }

@@ -217,11 +217,19 @@ type AgentParticipantInfo struct {
 }
 
 func (c *Client) GetConversationsPage(ctx context.Context, nextCursor string) (*CollectionResponse[ConversationCursorMetadata, Conversation], error) {
+	return c.GetConversationsPageIn(ctx, "PRIMARY_INBOX", nextCursor)
+}
+
+// GetConversationsPageIn reads one page of the conversations of a category
+// (for example PRIMARY_INBOX, SECONDARY_INBOX, INBOX, or ARCHIVE), newest
+// activity first. CommSync's catch-up reads every category it knows.
+func (c *Client) GetConversationsPageIn(ctx context.Context, category, nextCursor string) (*CollectionResponse[ConversationCursorMetadata, Conversation], error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
 	zerolog.Ctx(ctx).Info().
 		Bool("has_cursor", nextCursor != "").
+		Str("category", category).
 		Msg("Getting conversations page")
 	var response GraphQlResponse
 	_, err := c.newAuthedRequest(http.MethodGet, linkedInVoyagerMessagingGraphQLURL).
@@ -229,7 +237,7 @@ func (c *Client) GetConversationsPage(ctx context.Context, nextCursor string) (*
 			"mailboxUrn": url.QueryEscape(c.userEntityURN.WithPrefix("urn", "li", "fsd_profile").String()),
 			"nextCursor": url.QueryEscape(nextCursor),
 			"count":      "20",
-			"query":      "(predicateUnions:List((conversationCategoryPredicate:(category:PRIMARY_INBOX))))",
+			"query":      "(predicateUnions:List((conversationCategoryPredicate:(category:" + category + "))))",
 		}).
 		Do(ctx, &response)
 	if err != nil {

@@ -60,6 +60,13 @@ func (l *LinkedInClient) deleteURN(ctx context.Context, urn linkedingo.URN) {
 }
 
 func (l *LinkedInClient) handleConversations(ctx context.Context, convs []linkedingo.Conversation, synced *int, handled *[]<-chan struct{}) (limitReached bool) {
+	return l.handleConversationsIn(ctx, convs, synced, handled, false)
+}
+
+// handleConversationsIn is handleConversations. With anyFolder (CommSync's
+// catch-up), a conversation outside the inbox (archived, for example) gets a
+// room too, with no create limit: a message there must reach CommSync.
+func (l *LinkedInClient) handleConversationsIn(ctx context.Context, convs []linkedingo.Conversation, synced *int, handled *[]<-chan struct{}, anyFolder bool) (limitReached bool) {
 	log := zerolog.Ctx(ctx)
 
 	for _, conv := range convs {
@@ -68,7 +75,7 @@ func (l *LinkedInClient) handleConversations(ctx context.Context, convs []linked
 			continue
 		}
 		inInbox := slices.Contains(conv.Categories, "INBOX")
-		if !inInbox && (l.main.Config.ArchiveTag == "" || !slices.Contains(conv.Categories, "ARCHIVE")) {
+		if !inInbox && !anyFolder && (l.main.Config.ArchiveTag == "" || !slices.Contains(conv.Categories, "ARCHIVE")) {
 			continue
 		}
 
@@ -105,7 +112,7 @@ func (l *LinkedInClient) handleConversations(ctx context.Context, convs []linked
 				return c.Str("update", "sync")
 			},
 			PortalKey:    portalKey,
-			CreatePortal: inInbox && (l.main.Config.Sync.CreateLimit == 0 || *synced < l.main.Config.Sync.CreateLimit),
+			CreatePortal: anyFolder || inInbox && (l.main.Config.Sync.CreateLimit == 0 || *synced < l.main.Config.Sync.CreateLimit),
 		}
 		if inInbox {
 			*synced++

@@ -70,11 +70,10 @@ type LinkedInClient struct {
 	catchUpStateLock       sync.Mutex
 	catchUpFailures        map[string]int
 	catchUpTruncatedLogged bool
+	catchUpRefusedLists    map[string]bool
 	onlineWatch            onlineWatch
 	link                   *linkedingo.LinkTransport
 	incoming               incomingHealth
-	outsideInboxLock       sync.Mutex
-	outsideInbox           map[linkedingo.URN]bool
 }
 
 var (

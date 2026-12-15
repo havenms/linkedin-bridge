@@ -46,9 +46,9 @@ package connector
 // flag that every teardown sets first, and no second timer.
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -342,20 +342,17 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	log := zerolog.Ctx(ctx).With().Str("action", "commsync_catch_up").Str("reason", reason).Logger()
 	ctx = log.WithContext(ctx)
 
-	// The delta keeps the sync token fresh, applies deletions, and shows a
-	// changed conversation outside the inbox. The passes do not depend on
-	// it: a token that LinkedIn no longer takes only costs a log line.
+	// The delta keeps the sync token fresh and applies deletions. Its
+	// changed conversations go into the pass too, in any folder, so a
+	// folder that no list covers still reaches CommSync. The passes do not
+	// depend on it: a token that LinkedIn no longer takes only costs a log
+	// line.
 	convs, err := l.getConversationsBySyncToken(ctx)
 	if err != nil {
 		if isNotSentLinkError(err) || ctx.Err() != nil {
 			return err
 		}
-		log.Warn().Err(err).Msg("The sync token delta failed; the catch-up reads the inbox anyway")
-	}
-	for _, conv := range convs {
-		if !slices.Contains(conv.Categories, "INBOX") {
-			l.warnOutsideInbox(ctx, conv)
-		}
+		log.Warn().Err(err).Msg("The sync token delta failed; the catch-up reads the lists anyway")
 	}
 
 	l.catchUpRunLock.Lock()
@@ -371,6 +368,9 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	if l.catchUpFailures == nil {
 		l.catchUpFailures = map[string]int{}
 	}
+	if l.catchUpRefusedLists == nil {
+		l.catchUpRefusedLists = map[string]bool{}
+	}
 	pass := &catchUpPass{
 		platform:  linkedInCatchUp{l},
 		bridge:    linkedInCatchUp{l},
@@ -378,9 +378,12 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 		log:       log,
 		failures:  l.catchUpFailures,
 		truncated: &l.catchUpTruncatedLogged,
+		refused:   l.catchUpRefusedLists,
+		self:      networkid.UserID(l.userID),
 	}
 	for range catchUpMaxPassesInARow {
-		res, err := pass.run(ctx, &state)
+		res, err := pass.run(ctx, &state, convs)
+		convs = nil
 		if res.Missed > 0 {
 			l.incoming.addMissed(res.Missed, clock.Now())
 			log.Warn().
@@ -390,6 +393,13 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 			l.userLogin.BridgeState.Send(l.connectedState())
 		} else if res.Delivered > 0 {
 			log.Warn().Int("delivered", res.Delivered).Msg("The catch-up brought messages that the bridge did not have")
+		}
+		if res.Edited+res.Removed+res.Reactions > 0 {
+			log.Info().
+				Int("edited", res.Edited).
+				Int("removed", res.Removed).
+				Int("reactions", res.Reactions).
+				Msg("The catch-up brought changes to messages that the bridge had")
 		}
 		if err != nil {
 			return err
@@ -432,8 +442,8 @@ func (l *LinkedInClient) saveCatchUpState(ctx context.Context, state catchUpStat
 // linkedInCatchUp is the catch-up seam over LinkedIn and the bridge.
 type linkedInCatchUp struct{ l *LinkedInClient }
 
-func (c linkedInCatchUp) conversations(ctx context.Context, cursor string) ([]linkedingo.Conversation, string, error) {
-	page, err := c.l.client.GetConversationsPage(ctx, cursor)
+func (c linkedInCatchUp) conversations(ctx context.Context, category, cursor string) ([]linkedingo.Conversation, string, error) {
+	page, err := c.l.client.GetConversationsPageIn(ctx, category, cursor)
 	if err != nil || page == nil {
 		return nil, "", err
 	}
@@ -469,7 +479,7 @@ func (c linkedInCatchUp) room(ctx context.Context, conv linkedingo.Conversation)
 
 func (c linkedInCatchUp) open(ctx context.Context, conv linkedingo.Conversation) (bool, error) {
 	var handled []<-chan struct{}
-	c.l.handleConversations(ctx, []linkedingo.Conversation{conv}, new(int), &handled)
+	c.l.handleConversationsIn(ctx, []linkedingo.Conversation{conv}, new(int), &handled, true)
 	if len(handled) == 0 {
 		return false, nil
 	}
@@ -482,9 +492,115 @@ func (c linkedInCatchUp) open(ctx context.Context, conv linkedingo.Conversation)
 	return true, nil
 }
 
-func (c linkedInCatchUp) known(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message) (bool, error) {
-	parts, err := c.l.main.Bridge.DB.Message.GetAllPartsByID(ctx, key.Receiver, msg.MessageID())
-	return len(parts) > 0, err
+func (c linkedInCatchUp) reactors(ctx context.Context, msg linkedingo.URN, emoji string) ([]networkid.UserID, error) {
+	page, err := c.l.client.GetReactors(ctx, msg, emoji)
+	if err != nil || page == nil {
+		return nil, err
+	}
+	out := make([]networkid.UserID, 0, len(page.Elements))
+	for _, reactor := range page.Elements {
+		if id := reactor.EntityURN.ID(); id != "" {
+			out = append(out, networkid.UserID(id))
+		}
+	}
+	return out, nil
+}
+
+func (c linkedInCatchUp) held(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message) (heldMessage, error) {
+	db := c.l.main.Bridge.DB
+	parts, err := db.Message.GetAllPartsByID(ctx, key.Receiver, msg.MessageID())
+	if err != nil || len(parts) == 0 {
+		return heldMessage{}, err
+	}
+	held := heldMessage{Known: true}
+	// An edit of a message in more than one part cannot be applied, as in
+	// the realtime path, so the pass does not ask for one.
+	if msg.MessageBodyRenderFormat == linkedingo.MessageBodyRenderFormatEdited && len(parts) == 1 {
+		editHash, err := getEditHash(msg)
+		if err != nil {
+			return heldMessage{}, err
+		}
+		meta, _ := parts[0].Metadata.(*MessageMetadata)
+		held.Stale = meta == nil || !bytes.Equal(meta.EditHash, editHash)
+	}
+	reactions, err := db.Reaction.GetAllToMessage(ctx, key.Receiver, msg.MessageID())
+	if err != nil {
+		return heldMessage{}, err
+	}
+	for _, r := range reactions {
+		emoji := string(r.EmojiID)
+		if emoji == "" {
+			emoji = r.Emoji
+		}
+		if held.Reactions == nil {
+			held.Reactions = map[string][]networkid.UserID{}
+		}
+		held.Reactions[emoji] = append(held.Reactions[emoji], r.SenderID)
+	}
+	return held, nil
+}
+
+// trackedMeta returns the event meta of a catch-up change, and the channel
+// that closes when the bridge handled the event.
+func trackedMeta(key networkid.PortalKey, kind string, msg linkedingo.Message, typ bridgev2.RemoteEventType, sender bridgev2.EventSender) (simplevent.EventMeta, chan struct{}, func(bridgev2.EventHandlingResult)) {
+	handled := make(chan struct{})
+	closeHandled := sync.OnceFunc(func() { close(handled) })
+	meta := simplevent.EventMeta{
+		Type:           typ,
+		PortalKey:      key,
+		Sender:         sender,
+		PostHandleFunc: func(context.Context, *bridgev2.Portal) { closeHandled() },
+		LogContext: func(c zerolog.Context) zerolog.Context {
+			return c.Str("update", "commsync_catch_up_"+kind).Stringer("entity_urn", msg.EntityURN)
+		},
+	}
+	done := func(res bridgev2.EventHandlingResult) {
+		if !res.Queued && !res.Success {
+			closeHandled()
+		}
+	}
+	return meta, handled, done
+}
+
+func (c linkedInCatchUp) edit(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message) <-chan struct{} {
+	meta, handled, done := trackedMeta(key, "edit", msg, bridgev2.RemoteEventEdit, c.l.makeSender(msg.Sender))
+	done(c.l.main.Bridge.QueueRemoteEvent(c.l.userLogin, &simplevent.Message[linkedingo.Message]{
+		EventMeta:       meta,
+		ID:              msg.MessageID(),
+		TargetMessage:   msg.MessageID(),
+		Data:            msg,
+		ConvertEditFunc: c.l.convertEditToMatrix,
+	}))
+	return handled
+}
+
+func (c linkedInCatchUp) remove(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message) <-chan struct{} {
+	meta, handled, done := trackedMeta(key, "remove", msg, bridgev2.RemoteEventMessageRemove, c.l.makeSender(msg.Sender))
+	done(c.l.main.Bridge.QueueRemoteEvent(c.l.userLogin, &simplevent.MessageRemove{
+		EventMeta:     meta,
+		TargetMessage: msg.MessageID(),
+	}))
+	return handled
+}
+
+func (c linkedInCatchUp) react(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, emoji string, sender networkid.UserID, add bool) <-chan struct{} {
+	typ := bridgev2.RemoteEventReaction
+	if !add {
+		typ = bridgev2.RemoteEventReactionRemove
+	}
+	who := bridgev2.EventSender{
+		Sender:      sender,
+		SenderLogin: networkid.UserLoginID(sender),
+		IsFromMe:    string(sender) == string(c.l.userID),
+	}
+	meta, handled, done := trackedMeta(key, "reaction", msg, typ, who)
+	done(c.l.main.Bridge.QueueRemoteEvent(c.l.userLogin, &simplevent.Reaction{
+		EventMeta:     meta,
+		EmojiID:       networkid.EmojiID(emoji),
+		Emoji:         emoji,
+		TargetMessage: msg.MessageID(),
+	}))
+	return handled
 }
 
 func (c linkedInCatchUp) deliver(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, history bool) <-chan struct{} {
@@ -518,10 +634,10 @@ func (l *LinkedInClient) wasDeliveredByStream(messageURN linkedingo.URN) bool {
 func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, history bool) <-chan struct{} {
 	handled := make(chan struct{})
 	closeHandled := sync.OnceFunc(func() { close(handled) })
+	// Not convertUnbridgedEditToMatrix: it refuses an edited message when a
+	// newer message is in the room, and a catch-up fills exactly that gap.
+	// convertToMatrix stamps the edit hash of an edited message.
 	convert := l.convertToMatrix
-	if msg.MessageBodyRenderFormat == linkedingo.MessageBodyRenderFormatEdited {
-		convert = l.convertUnbridgedEditToMatrix
-	}
 	if history {
 		inner := convert
 		convert = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg linkedingo.Message) (*bridgev2.ConvertedMessage, error) {
@@ -555,29 +671,4 @@ func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid
 		closeHandled()
 	}
 	return handled
-}
-
-// warnOutsideInbox logs, once for each conversation, a changed conversation
-// that the sync leaves out because it is not in the inbox. Without this
-// line such a conversation is gone without a trace.
-func (l *LinkedInClient) warnOutsideInbox(ctx context.Context, conv linkedingo.Conversation) {
-	if conv.EntityURN.IsEmpty() || slices.Contains(conv.Categories, "SPAM") {
-		return
-	}
-	l.outsideInboxLock.Lock()
-	if l.outsideInbox == nil {
-		l.outsideInbox = map[linkedingo.URN]bool{}
-	}
-	logged := l.outsideInbox[conv.EntityURN]
-	if !logged && len(l.outsideInbox) < 1000 {
-		l.outsideInbox[conv.EntityURN] = true
-	}
-	l.outsideInboxLock.Unlock()
-	if logged {
-		return
-	}
-	zerolog.Ctx(ctx).Warn().
-		Stringer("conversation_urn", conv.EntityURN).
-		Strs("categories", conv.Categories).
-		Msg("A changed conversation is not in the inbox, so the bridge leaves it out")
 }
