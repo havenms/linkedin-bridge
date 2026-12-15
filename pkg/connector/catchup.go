@@ -18,41 +18,29 @@ package connector
 
 // The safety net for incoming messages.
 //
-// Incoming messages have two paths: the realtime stream, and the catch-up
-// (getConversationsBySyncToken). Upstream runs the catch-up on Connect and
-// on each ClientConnection event of the stream. Two gaps lost messages:
+// Incoming messages have two paths: the realtime stream, and the catch-up.
+// The stream is fast, and it loses messages: a stream can stay open with no
+// events, it ends every few minutes, and the computer that carries it can
+// sleep for a week. The catch-up is the path that never loses one: each run
+// reads every message since the watermark of the login (catchup_pass.go),
+// with no age or count cap.
 //
-//  1. Nothing asks LinkedIn again between two reconnects. A stream that is
-//     open but carries no events loses every message until it ends.
-//  2. A catch-up backfills a conversation only when the newest message that
-//     LinkedIn lists is not in the database (CheckNeedsBackfillFunc). When
-//     the stream missed a reply, and a later message of the user's own got
-//     into the database first (a send from CommSync, or an echo that the
-//     stream did deliver), the reply is behind a known newest message. No
-//     later sync fetches it.
+// Three triggers run it, in one loop per login:
 //
-// The safety net closes both gaps:
+//   - the online edge of the computer (the link gateway's presence stream),
+//     so a computer that wakes catches up at once;
+//   - every reconnect of the realtime stream;
+//   - a safety timer, every catchUpEvery.
 //
-//   - One loop for each client runs the catch-up every catchUpEvery, and at
-//     once on a kick. Each reconnect of the stream kicks it. After a catch-up
-//     that failed, the next one runs after catchUpRetry, and the wait doubles
-//     with each failure in a row up to catchUpEvery. So the bridge sees a
-//     computer that comes back online within catchUpEvery at most, and an
-//     offline computer costs few requests and few log lines.
-//   - Each catch-up reads the newest page (gapPageSize messages) of every
-//     conversation in its delta, and queues each message that the database
-//     does not hold. The first catch-up after Connect also reads the
-//     conversations of this login with a message in the last
-//     gapRepairWindow (at most gapRepairMaxPortals), so a gap from before a
-//     restart closes too.
-//   - A repaired message older than liveRepairMaxAge carries
-//     historyContentKey, so CommSync files it as history: no badge, no push,
-//     no AI run.
-//   - A repaired message that the stream had to deliver counts as missed by
-//     the stream: the stream was up when LinkedIn delivered the message,
-//     streamGrace has passed, and the stream did not acknowledge it. The
-//     count goes into the bridge state (incomingStateKey), which CommSync
-//     reads on each session check, and a warning goes to the log.
+// After a run that failed (for example, the computer is offline), the next
+// one runs after catchUpRetry, and the wait doubles up to catchUpEvery. The
+// online edge ends that wait.
+//
+// A repaired message older than liveRepairMaxAge carries historyContentKey,
+// so CommSync files it as history: no badge, no push, no AI run. A repaired
+// message that the stream had to deliver counts as missed by the stream; the
+// count goes into the bridge state (incomingStateKey), and a warning goes to
+// the log.
 //
 // The loop follows the CommSync rule for retry loops: one scheduler, a stop
 // flag that every teardown sets first, and no second timer.
@@ -61,7 +49,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -76,18 +63,11 @@ import (
 )
 
 const (
-	// catchUpEvery is the time between two catch-ups while they succeed.
+	// catchUpEvery is the safety timer: the time between two runs while
+	// they succeed.
 	catchUpEvery = 5 * time.Minute
-	// catchUpRetry is the first wait after a catch-up that failed.
+	// catchUpRetry is the first wait after a run that failed.
 	catchUpRetry = 30 * time.Second
-	// gapPageSize is how many of the newest messages of a conversation a
-	// repair reads.
-	gapPageSize = 20
-	// gapRepairWindow and gapRepairMaxPortals bound the repair on Connect.
-	gapRepairWindow     = 30 * 24 * time.Hour
-	gapRepairMaxPortals = 25
-	// gapRepairPace is the wait between two page reads of one catch-up.
-	gapRepairPace = time.Second
 	// liveRepairMaxAge is the age above which a repaired message is history.
 	liveRepairMaxAge = 6 * time.Hour
 	// streamGrace is the time the stream has to deliver a message before a
@@ -103,14 +83,14 @@ const (
 	catchUpReasonConnect   = "connect"
 	catchUpReasonTimer     = "timer"
 	catchUpReasonReconnect = "reconnect"
+	catchUpReasonOnline    = "online"
 )
 
 // catchUpLoop runs one function again and again: at once after start, then
 // after every, after retry when the last run failed, and at once on a kick.
 // Only one run is in flight at a time. Kicks while a run is in flight fold
-// into one. Every run has the reason catchUpReasonConnect until a run with
-// that reason succeeds, so the wide sweep of the first run is never lost to
-// a failure (for example, the computer is asleep when the bridge starts).
+// into one. The reason only names the trigger in the log: every run is the
+// same full catch-up.
 type catchUpLoop struct {
 	mu      sync.Mutex
 	stopped bool
@@ -135,12 +115,8 @@ func (c *catchUpLoop) start(ctx context.Context, every, retry time.Duration, run
 	go func() {
 		defer close(done)
 		reason := catchUpReasonConnect
-		connectDone := false
 		failures := 0
 		for {
-			if !connectDone {
-				reason = catchUpReasonConnect
-			}
 			wait := every
 			err := run(ctx, reason)
 			if ctx.Err() != nil {
@@ -151,7 +127,6 @@ func (c *catchUpLoop) start(ctx context.Context, every, retry time.Duration, run
 				failures++
 			} else {
 				failures = 0
-				connectDone = connectDone || reason == catchUpReasonConnect
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -203,12 +178,66 @@ func (c *catchUpLoop) stop() {
 	}
 }
 
-// stopIncomingSafetyNet ends the catch-up loop, and then marks the stream
-// down. A stream-up time that outlived a disconnect would count a message
-// from the gap between two connections as missed by the stream.
+// stopIncomingSafetyNet ends the catch-up loop (its stop flag is the first
+// write), then the online watch, and then marks the stream down. A
+// stream-up time that outlived a disconnect would count a message from the
+// gap between two connections as missed by the stream.
 func (l *LinkedInClient) stopIncomingSafetyNet() {
 	l.catchUps.stop()
+	l.onlineWatch.stop()
 	l.incoming.streamDown()
+}
+
+// onlineWatch kicks the catch-up loop on each online edge of the computer
+// that holds the login. One watch per client. A kick after stop does
+// nothing, because the loop's stop flag is set first.
+type onlineWatch struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// start reads edges until stop. A watch that runs already stays as it is.
+func (w *onlineWatch) start(ctx context.Context, edges func(context.Context) <-chan linkedingo.LinkPresence, kick func(linkedingo.LinkPresence)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cancel != nil || edges == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	w.cancel, w.done = cancel, done
+	go func() {
+		defer close(done)
+		for p := range edges(ctx) {
+			kick(p)
+		}
+	}()
+}
+
+// stop ends the watch and waits for it.
+func (w *onlineWatch) stop() {
+	w.mu.Lock()
+	cancel, done := w.cancel, w.done
+	w.cancel, w.done = nil, nil
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+// watchOnline starts the online watch of this client. A client with no link
+// transport (a test) has none.
+func (l *LinkedInClient) watchOnline(ctx context.Context) {
+	if l.link == nil {
+		return
+	}
+	log := zerolog.Ctx(ctx)
+	l.onlineWatch.start(ctx, l.link.OnlineEdges, func(p linkedingo.LinkPresence) {
+		log.Info().Str("tunnel", p.Tunnel()).Msg("The computer is online; catching up")
+		l.catchUps.kickNow(catchUpReasonOnline)
+	})
 }
 
 // incomingHealth is what the safety net knows about the stream.
@@ -268,31 +297,6 @@ func (l *LinkedInClient) connectedState() status.BridgeState {
 	return status.BridgeState{StateEvent: status.StateConnected, Info: l.incoming.info()}
 }
 
-// gapMessages returns the messages of a page that the database does not
-// hold, oldest first. It skips recalled and system messages, every message
-// from before the oldest message that the portal holds (the backfill owns
-// that range), and every message after newestAllowed. A message that young
-// can be a send of our own whose row the bridge still writes, or an event
-// that the portal still works on, so the stream and the next catch-up own it.
-func gapMessages(page []linkedingo.Message, oldestKnown, newestAllowed time.Time, known func(linkedingo.Message) bool) []linkedingo.Message {
-	var out []linkedingo.Message
-	for _, msg := range page {
-		switch msg.MessageBodyRenderFormat {
-		case linkedingo.MessageBodyRenderFormatRecalled, linkedingo.MessageBodyRenderFormatSystem:
-			continue
-		}
-		if msg.EntityURN.IsEmpty() || msg.DeliveredAt.IsZero() {
-			continue
-		}
-		if !msg.DeliveredAt.After(oldestKnown) || msg.DeliveredAt.After(newestAllowed) || known(msg) {
-			continue
-		}
-		out = append(out, msg)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].DeliveredAt.Before(out[j].DeliveredAt.Time) })
-	return out
-}
-
 // isHistoryRepair is true for a repaired message that CommSync files as
 // history.
 func isHistoryRepair(deliveredAt, now time.Time) bool {
@@ -326,11 +330,11 @@ func isNotSentLinkError(err error) bool {
 }
 
 // errCatchUpNotLoggedIn ends a run before any request. It is an error, so
-// the loop tries again and keeps the reason of the run.
+// the loop tries again.
 var errCatchUpNotLoggedIn = errors.New("the login has no session yet")
 
-// catchUp is one run of the safety net. It returns nil only when it read
-// every conversation that the reason asks for, or logged why it could not.
+// catchUp is one run of the safety net: the delta of the sync token, then
+// catch-up passes (catchup_pass.go) until one ends at a recent start.
 func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	if !l.IsLoggedIn() {
 		return errCatchUpNotLoggedIn
@@ -338,112 +342,165 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	log := zerolog.Ctx(ctx).With().Str("action", "commsync_catch_up").Str("reason", reason).Logger()
 	ctx = log.WithContext(ctx)
 
+	// The delta keeps the sync token fresh, applies deletions, and shows a
+	// changed conversation outside the inbox. The passes do not depend on
+	// it: a token that LinkedIn no longer takes only costs a log line.
 	convs, err := l.getConversationsBySyncToken(ctx)
 	if err != nil {
-		return err
+		if isNotSentLinkError(err) || ctx.Err() != nil {
+			return err
+		}
+		log.Warn().Err(err).Msg("The sync token delta failed; the catch-up reads the inbox anyway")
 	}
-	var keys []networkid.PortalKey
-	seen := map[networkid.PortalKey]bool{}
 	for _, conv := range convs {
 		if !slices.Contains(conv.Categories, "INBOX") {
 			l.warnOutsideInbox(ctx, conv)
-			continue
-		}
-		key := l.makePortalKey(conv)
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
-	}
-	if reason == catchUpReasonConnect {
-		recent, err := l.recentPortals(ctx, time.Now())
-		if err != nil {
-			log.Err(err).Msg("Failed to list the recent conversations for the gap repair")
-		}
-		for _, key := range recent {
-			if !seen[key] {
-				seen[key] = true
-				keys = append(keys, key)
-			}
 		}
 	}
 
-	repaired, missed := 0, 0
-	for i, key := range keys {
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(gapRepairPace):
-			}
-		}
-		r, m, err := l.repairGap(ctx, key, time.Now())
-		repaired += r
-		missed += m
-		if err != nil {
-			if isNotSentLinkError(err) || ctx.Err() != nil {
-				return err
-			}
-			log.Err(err).Str("portal_id", string(key.ID)).Msg("Failed to check a conversation for missed messages")
+	l.catchUpRunLock.Lock()
+	defer l.catchUpRunLock.Unlock()
+	clock := realClock{}
+	state := l.loadCatchUpState()
+	if seedCatchUpState(&state, l.syncedBefore(), clock.Now()) {
+		log.Info().Time("watermark", state.Watermark.Time).Msg("First catch-up watermark of this login")
+		if err := l.saveCatchUpState(ctx, state); err != nil {
+			return err
 		}
 	}
-	if missed > 0 {
-		l.incoming.addMissed(missed, time.Now())
-		log.Warn().
-			Int("missed_by_stream", missed).
-			Int("repaired", repaired).
-			Msg("The realtime stream missed messages; the catch-up brought them")
-		l.userLogin.BridgeState.Send(l.connectedState())
-	} else if repaired > 0 {
-		log.Warn().Int("repaired", repaired).Msg("The catch-up brought messages that the bridge did not have")
+	if l.catchUpFailures == nil {
+		l.catchUpFailures = map[string]int{}
+	}
+	pass := &catchUpPass{
+		platform:  linkedInCatchUp{l},
+		bridge:    linkedInCatchUp{l},
+		clock:     clock,
+		log:       log,
+		failures:  l.catchUpFailures,
+		truncated: &l.catchUpTruncatedLogged,
+	}
+	for range catchUpMaxPassesInARow {
+		res, err := pass.run(ctx, &state)
+		if res.Missed > 0 {
+			l.incoming.addMissed(res.Missed, clock.Now())
+			log.Warn().
+				Int("missed_by_stream", res.Missed).
+				Int("delivered", res.Delivered).
+				Msg("The realtime stream missed messages; the catch-up brought them")
+			l.userLogin.BridgeState.Send(l.connectedState())
+		} else if res.Delivered > 0 {
+			log.Warn().Int("delivered", res.Delivered).Msg("The catch-up brought messages that the bridge did not have")
+		}
+		if err != nil {
+			return err
+		}
+		// A pass that resumed an old pass ends at that old start. The time
+		// after it needs a pass too, so it runs at once.
+		if clock.Now().Sub(res.Start) < catchUpEvery {
+			return nil
+		}
 	}
 	return nil
 }
 
-// repairGap reads the newest page of one conversation and queues each
-// message that the database does not hold. It returns how many it queued,
-// and how many of those the stream had to deliver.
-func (l *LinkedInClient) repairGap(ctx context.Context, key networkid.PortalKey, now time.Time) (repaired, missed int, err error) {
+// syncedBefore is true when the bridge synced this login before: a login
+// from before the watermark existed.
+func (l *LinkedInClient) syncedBefore() bool {
+	return !l.userLogin.Metadata.(*UserLoginMetadata).ConversationsSyncedUpTo.IsZero()
+}
+
+// loadCatchUpState copies the catch-up state out of the login metadata.
+func (l *LinkedInClient) loadCatchUpState() catchUpState {
+	l.catchUpStateLock.Lock()
+	defer l.catchUpStateLock.Unlock()
+	meta := l.userLogin.Metadata.(*UserLoginMetadata)
+	if meta.CatchUp == nil {
+		return catchUpState{}
+	}
+	return meta.CatchUp.clone()
+}
+
+// saveCatchUpState writes the catch-up state to the login metadata.
+func (l *LinkedInClient) saveCatchUpState(ctx context.Context, state catchUpState) error {
+	l.catchUpStateLock.Lock()
+	meta := l.userLogin.Metadata.(*UserLoginMetadata)
+	meta.CatchUp = &state
+	l.catchUpStateLock.Unlock()
+	return l.userLogin.Save(ctx)
+}
+
+// linkedInCatchUp is the catch-up seam over LinkedIn and the bridge.
+type linkedInCatchUp struct{ l *LinkedInClient }
+
+func (c linkedInCatchUp) conversations(ctx context.Context, cursor string) ([]linkedingo.Conversation, string, error) {
+	page, err := c.l.client.GetConversationsPage(ctx, cursor)
+	if err != nil || page == nil {
+		return nil, "", err
+	}
+	return page.Elements, page.Metadata.NextCursor, nil
+}
+
+func (c linkedInCatchUp) messagesBefore(ctx context.Context, conv linkedingo.URN, before time.Time, count int) ([]linkedingo.Message, error) {
+	page, err := c.l.client.GetMessagesBefore(ctx, conv, before, count)
+	if err != nil || page == nil {
+		return nil, err
+	}
+	return page.Elements, nil
+}
+
+func (c linkedInCatchUp) room(ctx context.Context, conv linkedingo.Conversation) (networkid.PortalKey, bool, time.Time, error) {
+	key := c.l.makePortalKey(conv)
 	if isPendingPortal(key.ID) {
-		return 0, 0, nil
+		return key, false, time.Time{}, nil
 	}
-	portal, err := l.main.Bridge.GetExistingPortalByKey(ctx, key)
+	portal, err := c.l.main.Bridge.GetExistingPortalByKey(ctx, key)
 	if err != nil || portal == nil || portal.MXID == "" {
-		return 0, 0, err
+		return key, false, time.Time{}, err
 	}
-	oldest, err := l.main.Bridge.DB.Message.GetFirstPortalMessage(ctx, key)
-	if err != nil || oldest == nil {
-		// No message yet: the first backfill owns this conversation.
-		return 0, 0, err
-	}
-	page, err := l.client.GetMessagesBefore(ctx, linkedingo.NewURN(key.ID), now, gapPageSize)
+	oldest, err := c.l.main.Bridge.DB.Message.GetFirstPortalMessage(ctx, key)
 	if err != nil {
-		return 0, 0, err
+		return key, false, time.Time{}, err
 	}
-	var dbErr error
-	gap := gapMessages(page.Elements, oldest.Timestamp, now.Add(-streamGrace), func(msg linkedingo.Message) bool {
-		parts, err := l.main.Bridge.DB.Message.GetAllPartsByID(ctx, key.Receiver, msg.MessageID())
-		if err != nil {
-			dbErr = err
-			return true
-		}
-		return len(parts) > 0
-	})
-	if dbErr != nil {
-		return 0, 0, dbErr
+	if oldest == nil {
+		return key, true, time.Time{}, nil
 	}
-	for _, msg := range gap {
-		if l.wasDeliveredByStream(msg.EntityURN) {
-			// The stream brought it, and the portal still works on it.
-			continue
-		}
-		if l.incoming.missedByStreamAt(msg.DeliveredAt.Time, now) {
-			missed++
-		}
-		l.queueRepairedMessage(ctx, key, msg, isHistoryRepair(msg.DeliveredAt.Time, now))
-		repaired++
+	return key, true, oldest.Timestamp, nil
+}
+
+func (c linkedInCatchUp) open(ctx context.Context, conv linkedingo.Conversation) (bool, error) {
+	var handled []<-chan struct{}
+	c.l.handleConversations(ctx, []linkedingo.Conversation{conv}, new(int), &handled)
+	if len(handled) == 0 {
+		return false, nil
 	}
-	return repaired, missed, nil
+	if !waitForConversationsHandled(ctx, *zerolog.Ctx(ctx), handled) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, errors.New("the new conversation was not handled in time")
+	}
+	return true, nil
+}
+
+func (c linkedInCatchUp) known(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message) (bool, error) {
+	parts, err := c.l.main.Bridge.DB.Message.GetAllPartsByID(ctx, key.Receiver, msg.MessageID())
+	return len(parts) > 0, err
+}
+
+func (c linkedInCatchUp) deliver(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, history bool) <-chan struct{} {
+	return c.l.queueRepairedMessage(ctx, key, msg, history)
+}
+
+func (c linkedInCatchUp) ackedByStream(msg linkedingo.Message) bool {
+	return c.l.wasDeliveredByStream(msg.EntityURN)
+}
+
+func (c linkedInCatchUp) missedByStream(deliveredAt, now time.Time) bool {
+	return c.l.incoming.missedByStreamAt(deliveredAt, now)
+}
+
+func (c linkedInCatchUp) saveState(ctx context.Context, state catchUpState) error {
+	return c.l.saveCatchUpState(ctx, state)
 }
 
 // wasDeliveredByStream is true for a message that the stream delivered in
@@ -456,8 +513,11 @@ func (l *LinkedInClient) wasDeliveredByStream(messageURN linkedingo.URN) bool {
 }
 
 // queueRepairedMessage queues one message that the stream and the backfill
-// both missed. It never creates a portal.
-func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, history bool) {
+// both missed. It never creates a portal. The channel closes when the
+// bridge handled the message, or at once when the bridge did not take it.
+func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, history bool) <-chan struct{} {
+	handled := make(chan struct{})
+	closeHandled := sync.OnceFunc(func() { close(handled) })
 	convert := l.convertToMatrix
 	if msg.MessageBodyRenderFormat == linkedingo.MessageBodyRenderFormatEdited {
 		convert = l.convertUnbridgedEditToMatrix
@@ -470,9 +530,10 @@ func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid
 			return cm, err
 		}
 	}
-	l.main.Bridge.QueueRemoteEvent(l.userLogin, &simplevent.Message[linkedingo.Message]{
+	res := l.main.Bridge.QueueRemoteEvent(l.userLogin, &simplevent.Message[linkedingo.Message]{
 		EventMeta: simplevent.EventMeta{
-			Type: bridgev2.RemoteEventMessage,
+			Type:           bridgev2.RemoteEventMessage,
+			PostHandleFunc: func(context.Context, *bridgev2.Portal) { closeHandled() },
 			LogContext: func(c zerolog.Context) zerolog.Context {
 				return c.
 					Str("update", "commsync_gap_repair").
@@ -488,52 +549,12 @@ func (l *LinkedInClient) queueRepairedMessage(ctx context.Context, key networkid
 		Data:               msg,
 		ConvertMessageFunc: convert,
 	})
-}
-
-// recentPortals returns the conversations of this login with a message in
-// the last gapRepairWindow, newest first, at most gapRepairMaxPortals.
-func (l *LinkedInClient) recentPortals(ctx context.Context, now time.Time) ([]networkid.PortalKey, error) {
-	ups, err := l.main.Bridge.DB.UserPortal.GetAllForLogin(ctx, l.userLogin.UserLogin)
-	if err != nil {
-		return nil, err
+	if !res.Queued && !res.Success {
+		// The bridge dropped it before a room took it. The pass checks the
+		// database next, and tries the conversation again.
+		closeHandled()
 	}
-	type recent struct {
-		key  networkid.PortalKey
-		last time.Time
-	}
-	var list []recent
-	for _, up := range ups {
-		if isPendingPortal(up.Portal.ID) {
-			continue
-		}
-		last, err := l.main.Bridge.DB.Message.GetLastNInPortal(ctx, up.Portal, 1)
-		if err != nil {
-			return nil, err
-		}
-		if len(last) == 0 || now.Sub(last[0].Timestamp) > gapRepairWindow {
-			continue
-		}
-		list = append(list, recent{up.Portal, last[0].Timestamp})
-	}
-	return newestPortals(list, func(r recent) (networkid.PortalKey, time.Time) { return r.key, r.last }), nil
-}
-
-// newestPortals sorts by time, newest first, and keeps gapRepairMaxPortals.
-func newestPortals[T any](list []T, of func(T) (networkid.PortalKey, time.Time)) []networkid.PortalKey {
-	sort.SliceStable(list, func(i, j int) bool {
-		_, a := of(list[i])
-		_, b := of(list[j])
-		return a.After(b)
-	})
-	keys := make([]networkid.PortalKey, 0, min(len(list), gapRepairMaxPortals))
-	for _, item := range list {
-		if len(keys) == gapRepairMaxPortals {
-			break
-		}
-		key, _ := of(item)
-		keys = append(keys, key)
-	}
-	return keys
+	return handled
 }
 
 // warnOutsideInbox logs, once for each conversation, a changed conversation

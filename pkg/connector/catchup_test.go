@@ -155,41 +155,6 @@ func TestCatchUpLoopRetriesSoonerAfterAFailure(t *testing.T) {
 	require.Eventually(t, func() bool { return len(rec.got()) >= 3 }, 2*time.Second, 5*time.Millisecond)
 }
 
-func TestCatchUpLoopRunsTheConnectSweepOnTheFirstSuccessfulRunAfterFailures(t *testing.T) {
-	var mu sync.Mutex
-	var reasons []string
-	run := func(ctx context.Context, reason string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		reasons = append(reasons, reason)
-		if len(reasons) <= 3 {
-			return errors.New("device offline")
-		}
-		return nil
-	}
-	got := func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), reasons...)
-	}
-	var loop catchUpLoop
-	loop.start(context.Background(), time.Hour, 10*time.Millisecond, run)
-	defer loop.stop()
-
-	// A reconnect while the first runs fail keeps the connect reason.
-	require.Eventually(t, func() bool { return len(got()) >= 1 }, time.Second, time.Millisecond)
-	loop.kickNow(catchUpReasonReconnect)
-	require.Eventually(t, func() bool { return len(got()) >= 4 }, 2*time.Second, time.Millisecond)
-	assert.Equal(t, []string{
-		catchUpReasonConnect, catchUpReasonConnect, catchUpReasonConnect, catchUpReasonConnect,
-	}, got()[:4], "the fourth run is the first success, and it still sweeps")
-
-	// After the sweep succeeded, a kick has its own reason.
-	loop.kickNow(catchUpReasonReconnect)
-	require.Eventually(t, func() bool { return len(got()) >= 5 }, time.Second, time.Millisecond)
-	assert.Equal(t, catchUpReasonReconnect, got()[4])
-}
-
 func TestRetryWaitDoublesUpToThePeriod(t *testing.T) {
 	assert.Equal(t, 30*time.Second, retryWait(catchUpRetry, catchUpEvery, 0))
 	assert.Equal(t, time.Minute, retryWait(catchUpRetry, catchUpEvery, 1))
@@ -207,46 +172,18 @@ func testMessage(id string, at time.Time, format linkedingo.MessageBodyRenderFor
 	}
 }
 
-// The incident of 2026-12-15: the database holds the user's own messages,
-// the newest one included. LinkedIn lists a reply of the other person
-// between them. The newest message is known, so the sync never fetched the
-// reply. The gap repair finds it.
-func TestGapMessagesFindsAReplyBehindAKnownNewestMessage(t *testing.T) {
-	base := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
-	ownFirst := testMessage("own-1", base, linkedingo.MessageBodyRenderFormatDefault)
-	reply := testMessage("reply-1", base.Add(30*time.Minute), linkedingo.MessageBodyRenderFormatDefault)
-	reply2 := testMessage("reply-2", base.Add(40*time.Minute), linkedingo.MessageBodyRenderFormatDefault)
-	ownNewest := testMessage("own-2", base.Add(2*time.Hour), linkedingo.MessageBodyRenderFormatDefault)
-	known := map[networkid.MessageID]bool{ownFirst.MessageID(): true, ownNewest.MessageID(): true}
-
-	// LinkedIn lists the newest message first.
-	page := []linkedingo.Message{ownNewest, reply2, reply, ownFirst}
-	gap := gapMessages(page, base, base.Add(24*time.Hour), func(msg linkedingo.Message) bool { return known[msg.MessageID()] })
-	require.Len(t, gap, 2)
-	assert.Equal(t, reply.MessageID(), gap[0].MessageID(), "oldest first")
-	assert.Equal(t, reply2.MessageID(), gap[1].MessageID())
-}
-
-func TestGapMessagesSkips(t *testing.T) {
-	base := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
-	before := testMessage("before", base.Add(-time.Minute), linkedingo.MessageBodyRenderFormatDefault)
-	atOldest := testMessage("at-oldest", base, linkedingo.MessageBodyRenderFormatDefault)
-	recalled := testMessage("recalled", base.Add(time.Minute), linkedingo.MessageBodyRenderFormatRecalled)
-	system := testMessage("system", base.Add(time.Minute), linkedingo.MessageBodyRenderFormatSystem)
-	noURN := linkedingo.Message{DeliveredAt: jsontime.UM(base.Add(time.Minute))}
-	noTime := testMessage("no-time", time.Time{}, linkedingo.MessageBodyRenderFormatDefault)
-	noTime.DeliveredAt = jsontime.UnixMilli{}
-	edited := testMessage("edited", base.Add(time.Minute), linkedingo.MessageBodyRenderFormatEdited)
-	tooYoung := testMessage("too-young", base.Add(time.Hour), linkedingo.MessageBodyRenderFormatDefault)
-
-	gap := gapMessages(
-		[]linkedingo.Message{before, atOldest, recalled, system, noURN, noTime, edited, tooYoung},
-		base,
-		base.Add(30*time.Minute),
-		func(linkedingo.Message) bool { return false },
-	)
-	require.Len(t, gap, 1, "only the edited message: an unknown edit still needs its message")
-	assert.Equal(t, edited.MessageID(), gap[0].MessageID())
+func TestWantedInCatchUp(t *testing.T) {
+	from := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
+	newest := from.Add(time.Hour)
+	def := linkedingo.MessageBodyRenderFormatDefault
+	assert.True(t, wantedInCatchUp(testMessage("in", from.Add(time.Minute), def), from, newest))
+	assert.True(t, wantedInCatchUp(testMessage("at-newest", newest, def), from, newest))
+	assert.True(t, wantedInCatchUp(testMessage("edited", from.Add(time.Minute), linkedingo.MessageBodyRenderFormatEdited), from, newest),
+		"an unknown edit still needs its message")
+	assert.False(t, wantedInCatchUp(testMessage("at-from", from, def), from, newest), "the watermark holds it")
+	assert.False(t, wantedInCatchUp(testMessage("young", newest.Add(time.Second), def), from, newest), "the stream owns it")
+	assert.False(t, wantedInCatchUp(testMessage("recalled", from.Add(time.Minute), linkedingo.MessageBodyRenderFormatRecalled), from, newest))
+	assert.False(t, wantedInCatchUp(testMessage("system", from.Add(time.Minute), linkedingo.MessageBodyRenderFormatSystem), from, newest))
 }
 
 func TestIsHistoryRepair(t *testing.T) {
@@ -299,10 +236,27 @@ func TestDisconnectMarksTheStreamDown(t *testing.T) {
 	firstUp := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
 	var l LinkedInClient
 	l.catchUps.start(context.Background(), time.Hour, time.Hour, func(context.Context, string) error { return nil })
+	edges := make(chan linkedingo.LinkPresence)
+	l.onlineWatch.start(context.Background(), func(ctx context.Context) <-chan linkedingo.LinkPresence {
+		out := make(chan linkedingo.LinkPresence)
+		go func() {
+			defer close(out)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case p := <-edges:
+					out <- p
+				}
+			}
+		}()
+		return out
+	}, func(linkedingo.LinkPresence) { l.catchUps.kickNow(catchUpReasonOnline) })
 	l.incoming.streamUp(firstUp)
 
 	l.stopIncomingSafetyNet()
 	assert.True(t, l.catchUps.stopped)
+	assert.Nil(t, l.onlineWatch.cancel, "the online watch ended too")
 
 	// The next connection is up 30 minutes later. A message from the gap
 	// between the two connections is not a miss of the stream.
@@ -311,25 +265,6 @@ func TestDisconnectMarksTheStreamDown(t *testing.T) {
 	now := secondUp.Add(10 * time.Minute)
 	assert.False(t, l.incoming.missedByStreamAt(firstUp.Add(10*time.Minute), now))
 	assert.True(t, l.incoming.missedByStreamAt(secondUp.Add(time.Minute), now))
-}
-
-func TestNewestPortalsKeepsTheNewest(t *testing.T) {
-	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
-	type item struct {
-		key  networkid.PortalKey
-		last time.Time
-	}
-	var list []item
-	for i := 0; i < gapRepairMaxPortals+5; i++ {
-		list = append(list, item{networkid.PortalKey{ID: networkid.PortalID(string(rune('a' + i)))}, now.Add(-time.Duration(i) * time.Hour)})
-	}
-	// Reverse, so the sort has work to do.
-	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
-		list[i], list[j] = list[j], list[i]
-	}
-	keys := newestPortals(list, func(it item) (networkid.PortalKey, time.Time) { return it.key, it.last })
-	require.Len(t, keys, gapRepairMaxPortals)
-	assert.Equal(t, networkid.PortalID("a"), keys[0].ID)
 }
 
 func TestIsPendingPortal(t *testing.T) {

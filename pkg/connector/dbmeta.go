@@ -54,6 +54,10 @@ type UserLoginMetadata struct {
 
 	// CommSync: the link credential of this sign-in (see link.go).
 	LinkLogin string `json:"link_login,omitempty"`
+	// CommSync: the catch-up watermark and the pass in progress
+	// (catchup_pass.go). A new sign-in keeps it, so the catch-up after the
+	// sign-in reads back to the last full catch-up.
+	CatchUp *catchUpState `json:"commsync_catch_up,omitempty"`
 }
 
 func (m *UserLoginMetadata) CopyFrom(other any) {

@@ -64,11 +64,17 @@ type LinkedInClient struct {
 	ackedMessages     map[linkedingo.URN]time.Time
 
 	// CommSync: the safety net for incoming messages (catchup.go).
-	catchUps         catchUpLoop
-	catchUpLock      sync.Mutex
-	incoming         incomingHealth
-	outsideInboxLock sync.Mutex
-	outsideInbox     map[linkedingo.URN]bool
+	catchUps               catchUpLoop
+	catchUpLock            sync.Mutex
+	catchUpRunLock         sync.Mutex
+	catchUpStateLock       sync.Mutex
+	catchUpFailures        map[string]int
+	catchUpTruncatedLogged bool
+	onlineWatch            onlineWatch
+	link                   *linkedingo.LinkTransport
+	incoming               incomingHealth
+	outsideInboxLock       sync.Mutex
+	outsideInbox           map[linkedingo.URN]bool
 }
 
 var (
@@ -92,11 +98,15 @@ func NewLinkedInClient(ctx context.Context, lc *LinkedInConnector, login *bridge
 		zerolog.Ctx(ctx).Warn().Msg("No cookies found in login metadata, using empty cookie jar")
 		cookies = linkedingo.NewEmptyStringCookieJar()
 	}
+	transport := lc.linkTransport(meta.LinkLogin)
+	// CommSync: the online edges of the computer come from the same
+	// transport (catchup.go).
+	client.link, _ = transport.(*linkedingo.LinkTransport)
 	client.client = linkedingo.NewClient(
 		ctx,
 		linkedingo.NewURN(login.ID),
 		cookies,
-		lc.linkTransport(meta.LinkLogin),
+		transport,
 		meta.XLIPageInstance,
 		meta.XLITrack,
 		meta.ConversationsSyncToken,
@@ -197,6 +207,7 @@ func (l *LinkedInClient) Connect(ctx context.Context) {
 	}
 	// CommSync: the safety net for incoming messages (catchup.go).
 	l.catchUps.start(ctx, catchUpEvery, catchUpRetry, l.catchUp)
+	l.watchOnline(ctx)
 }
 
 func (l *LinkedInClient) Disconnect() {

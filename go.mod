@@ -8,7 +8,7 @@ tool go.mau.fi/util/cmd/maubuild
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/havenms/bridge-linktransport v0.1.0
+	github.com/havenms/bridge-linktransport v0.2.0
 	github.com/rs/zerolog v1.35.1
 	github.com/stretchr/testify v1.12.0
 	go.mau.fi/util v0.11.2-0.20261123232031-42f343a1bef8

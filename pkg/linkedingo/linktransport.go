@@ -42,6 +42,10 @@ type LinkError = linktransport.Error
 // link gateway.
 type LinkTransport = linktransport.Transport
 
+// LinkPresence is the state of the computer that holds a login, from the
+// gateway's presence stream (LinkTransport.Presence and OnlineEdges).
+type LinkPresence = linktransport.Presence
+
 // The codes of a LinkError. The gateway and the computer send other codes in
 // the `X-Link-Error` header.
 const (
