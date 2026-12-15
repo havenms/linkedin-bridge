@@ -23,6 +23,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"slices"
@@ -343,6 +344,11 @@ type fakeBridge struct {
 	// queue tracks the events in flight, so a test can wait for an event
 	// that a crashed run left behind before it reads the database.
 	queue sync.WaitGroup
+	// perRun, when set, is the most messages the bridge handles in one run.
+	// The rest wait on release, and then are lost: a bridge slower than the
+	// wait of the pass.
+	perRun, handledThisRun int
+	release                chan struct{}
 }
 
 func newFakeBridge(li *fakeLinkedIn, clock *fakeClock) *fakeBridge {
@@ -502,6 +508,12 @@ func (b *fakeBridge) deliver(ctx context.Context, _ networkid.PortalKey, msg lin
 			return
 		}
 		b.mu.Lock()
+		if b.perRun > 0 && b.handledThisRun >= b.perRun {
+			b.mu.Unlock()
+			<-b.release
+			return
+		}
+		b.handledThisRun++
 		defer b.mu.Unlock()
 		if b.loseQueued != nil && b.loseQueued() {
 			b.lost++
@@ -830,7 +842,9 @@ func TestCatchUpLeavesAYoungMessageToTheStreamAndTheNextPass(t *testing.T) {
 	assertExactlyOnce(t, li, b, state.Watermark.Time)
 }
 
-func TestCatchUpSkipsAMessageTheStreamJustDelivered(t *testing.T) {
+// The stream acked a message, but the database does not hold it: its
+// handling is slow or failed. The pass queues it, and it lands once.
+func TestCatchUpQueuesAMessageTheStreamAckedButDidNotStore(t *testing.T) {
 	clock := &fakeClock{now: catchUpT0}
 	li := newFakeLinkedIn(clock)
 	li.add(1, catchUpT0.Add(-time.Hour))
@@ -844,7 +858,56 @@ func TestCatchUpSkipsAMessageTheStreamJustDelivered(t *testing.T) {
 	state := b.restart()
 	_, err := pass.run(context.Background(), &state, nil)
 	require.NoError(t, err)
-	assert.NotContains(t, b.db, m.MessageID(), "the room still works on it")
+	b.queue.Wait()
+	assert.Equal(t, 1, b.inserts[m.MessageID()])
+}
+
+// A bridge slower than the wait of the pass: each run stores 10 of the 50
+// new messages of one conversation. Progress is no failure, so the
+// conversation never reaches the give-up rule, and every message lands.
+func TestCatchUpNeverGivesUpOnAConversationThatMovesForward(t *testing.T) {
+	clock := &fakeClock{now: catchUpT0}
+	li := newFakeLinkedIn(clock)
+	li.add(0, catchUpT0.Add(-time.Hour))
+	b := newFakeBridge(li, clock)
+	b.syncUpTo(catchUpT0)
+	b.saved = catchUpState{Watermark: jsontime.UM(catchUpT0)}
+	clock.advance(2 * time.Hour)
+	var msgs []linkedingo.Message
+	for k := range 50 {
+		msgs = append(msgs, li.add(0, catchUpT0.Add(time.Duration(k+1)*time.Minute)))
+	}
+	b.perRun = 10
+	b.release = make(chan struct{})
+	defer func() {
+		close(b.release)
+		b.queue.Wait()
+	}()
+
+	pass := newPass(li, b, clock)
+	pass.handleWait = func(int) time.Duration { return 50 * time.Millisecond }
+	var res catchUpResult
+	var err error
+	runs := 0
+	for ; runs < 10; runs++ {
+		b.mu.Lock()
+		b.handledThisRun = 0
+		b.mu.Unlock()
+		state := b.restart()
+		res, err = pass.run(context.Background(), &state, nil)
+		if err == nil {
+			break
+		}
+		require.ErrorIs(t, err, errCatchUpIncomplete)
+	}
+	require.NoError(t, err)
+	assert.Equal(t, 4, runs, "four runs of 10, then the last 10 in a run that ends")
+	assert.Zero(t, res.Skipped)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, m := range msgs {
+		assert.Equal(t, 1, b.inserts[m.MessageID()], "message %s", m.EntityURN)
+	}
 }
 
 func TestCatchUpGoesOnWithoutAConversationThatAlwaysFails(t *testing.T) {
@@ -1119,4 +1182,45 @@ func TestCatchUpRemovesNoReactionThatLinkedInMayStillCount(t *testing.T) {
 	_, err = pass.run(context.Background(), &state, nil)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []networkid.UserID{"A", "B", "C"}, b.reactions[target.MessageID()]["👍"])
+}
+
+// The box keeps the JSON of the state as it was, and a save of the login
+// on another goroutine reads it under the lock of the box.
+func TestCatchUpBoxKeepsTheJSONAndTheLock(t *testing.T) {
+	meta := &UserLoginMetadata{CatchUp: &catchUpBox{}}
+	state := catchUpState{
+		Watermark: jsontime.UM(catchUpT0),
+		Pass:      &catchUpPassState{Start: jsontime.UM(catchUpT0.Add(time.Hour)), From: jsontime.UM(catchUpT0), Done: []string{"a"}},
+	}
+	meta.CatchUp.store(state)
+	data, err := json.Marshal(meta)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"commsync_catch_up":{"watermark":`)
+	var back UserLoginMetadata
+	require.NoError(t, json.Unmarshal(data, &back))
+	require.NotNil(t, back.CatchUp)
+	got := back.CatchUp.load()
+	assert.True(t, got.Watermark.Equal(state.Watermark.Time))
+	require.NotNil(t, got.Pass)
+	assert.True(t, got.Pass.Start.Equal(state.Pass.Start.Time))
+	assert.True(t, got.Pass.From.Equal(state.Pass.From.Time))
+	assert.Equal(t, state.Pass.Done, got.Pass.Done)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			_, _ = json.Marshal(meta)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			s := state.clone()
+			s.Pass.Done = append(s.Pass.Done, strconv.Itoa(i))
+			meta.CatchUp.store(s)
+		}
+	}()
+	wg.Wait()
 }

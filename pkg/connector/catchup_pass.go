@@ -185,7 +185,7 @@ type catchUpBridge interface {
 	// react queues a reaction of sender, or its removal.
 	react(ctx context.Context, key networkid.PortalKey, msg linkedingo.Message, emoji string, sender networkid.UserID, add bool) <-chan struct{}
 	// ackedByStream is true for a message that the stream delivered a moment
-	// ago, while the room still works on it.
+	// ago. Such a message is not a miss of the stream.
 	ackedByStream(msg linkedingo.Message) bool
 	// missedByStream is true for a message that the stream had to deliver.
 	missedByStream(deliveredAt, now time.Time) bool
@@ -229,6 +229,9 @@ type catchUpResult struct {
 	Removed       int
 	Reactions     int
 	Skipped       int
+	// Stored counts the queued messages that the database holds after a
+	// wait that ran out: the progress of a conversation that failed.
+	Stored int
 	// Complete is true when the pass ended and moved the watermark.
 	Complete bool
 }
@@ -263,6 +266,8 @@ type catchUpPass struct {
 
 	requests int
 	lastReq  time.Time
+	// handleWait overrides the wait for the bridge in a test.
+	handleWait func(events int) time.Duration
 }
 
 // run runs the pass in state.Pass, or starts one. extra holds changed
@@ -321,6 +326,15 @@ func (p *catchUpPass) run(ctx context.Context, state *catchUpState, extra []link
 			if isNotSentLinkError(err) {
 				_ = checkpoint()
 				return err
+			}
+			if got.Stored > 0 {
+				// The conversation moves forward, only slower than the wait. It
+				// is no failure, so it can never reach the give-up rule.
+				delete(p.failures, id)
+				complete = false
+				log.Warn().Err(err).Str("conversation_urn", id).Int("stored", got.Stored).
+					Msg("A conversation is still catching up; the next pass goes on with it")
+				return nil
 			}
 			p.failures[id]++
 			if p.failures[id] < catchUpGiveUp {
@@ -513,7 +527,10 @@ func (p *catchUpPass) conversation(ctx context.Context, conv linkedingo.Conversa
 				return res, err
 			}
 			if !held.Known {
-				if wantedInCatchUp(msg, readFrom, newest) && !p.bridge.ackedByStream(msg) {
+				// A message that the stream delivered but the database does not
+				// hold yet goes in too: its handling is slow or failed. bridgev2
+				// drops the second copy when the first one lands.
+				if wantedInCatchUp(msg, readFrom, newest) {
 					gap = append(gap, msg)
 				}
 				continue
@@ -578,12 +595,19 @@ func (p *catchUpPass) conversation(ctx context.Context, conv linkedingo.Conversa
 		now := p.clock.Now()
 		handled := make([]<-chan struct{}, 0, len(gap))
 		for _, msg := range gap {
-			if p.bridge.missedByStream(msg.DeliveredAt.Time, now) {
+			if !p.bridge.ackedByStream(msg) && p.bridge.missedByStream(msg.DeliveredAt.Time, now) {
 				res.Missed++
 			}
 			handled = append(handled, p.bridge.deliver(ctx, key, msg, isHistoryRepair(msg.DeliveredAt.Time, now)))
 		}
 		if err := p.waitHandled(ctx, handled); err != nil {
+			if ctx.Err() == nil {
+				for _, msg := range gap {
+					if held, herr := p.bridge.held(ctx, key, msg); herr == nil && held.Known {
+						res.Stored++
+					}
+				}
+			}
 			return res, err
 		}
 		for _, msg := range gap {
@@ -748,7 +772,13 @@ func wantedInCatchUp(msg linkedingo.Message, readFrom, newest time.Time) bool {
 
 // waitHandled waits until the bridge handled every queued event.
 func (p *catchUpPass) waitHandled(ctx context.Context, handled []<-chan struct{}) error {
-	deadline := time.NewTimer(catchUpHandleWait)
+	// A long backlog takes longer: a send to the room and a media download
+	// for each message.
+	wait := catchUpHandleWait + time.Duration(len(handled))*catchUpPace
+	if p.handleWait != nil {
+		wait = p.handleWait(len(handled))
+	}
+	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for _, ch := range handled {
 		select {

@@ -67,13 +67,15 @@ type LinkedInClient struct {
 	catchUps               catchUpLoop
 	catchUpLock            sync.Mutex
 	catchUpRunLock         sync.Mutex
-	catchUpStateLock       sync.Mutex
 	catchUpFailures        map[string]int
 	catchUpTruncatedLogged bool
 	catchUpRefusedLists    map[string]bool
-	onlineWatch            onlineWatch
-	link                   *linkedingo.LinkTransport
-	incoming               incomingHealth
+	// deltaOutsideInbox holds, under catchUpLock, the changed conversations
+	// outside the inbox that wait for a full catch-up pass.
+	deltaOutsideInbox []linkedingo.Conversation
+	onlineWatch       onlineWatch
+	link              *linkedingo.LinkTransport
+	incoming          incomingHealth
 }
 
 var (
@@ -92,6 +94,11 @@ func NewLinkedInClient(ctx context.Context, lc *LinkedInConnector, login *bridge
 		conversationReadState: map[linkedingo.URN]ConversationReadState{},
 	}
 	meta := login.Metadata.(*UserLoginMetadata)
+	// CommSync: the catch-up box exists before any goroutine of the login
+	// can save the metadata (see catchUpBox).
+	if meta.CatchUp == nil {
+		meta.CatchUp = &catchUpBox{}
+	}
 	cookies := meta.Cookies
 	if cookies == nil {
 		zerolog.Ctx(ctx).Warn().Msg("No cookies found in login metadata, using empty cookie jar")

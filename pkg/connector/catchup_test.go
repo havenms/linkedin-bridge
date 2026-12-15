@@ -278,3 +278,18 @@ func TestNotSentLinkErrorStopsTheRun(t *testing.T) {
 	assert.True(t, isNotSentLinkError(&linkedingo.LinkError{Code: linkedingo.LinkErrorDeviceOffline}))
 	assert.False(t, isNotSentLinkError(&linkedingo.LinkError{Code: linkedingo.LinkErrorTunnelLost}))
 }
+
+// A full pass drops only the conversations that it read; a delta that
+// came during the pass stays for the next one.
+func TestDeltaOutsideInboxWaitsForAFullPass(t *testing.T) {
+	l := &LinkedInClient{}
+	a := linkedingo.Conversation{EntityURN: linkedingo.NewURN("urn:li:msg_conversation:a")}
+	b := linkedingo.Conversation{EntityURN: linkedingo.NewURN("urn:li:msg_conversation:b")}
+	l.deltaOutsideInbox = []linkedingo.Conversation{a}
+	kept := l.keptDeltaOutsideInbox()
+	l.deltaOutsideInbox = append(l.deltaOutsideInbox, b)
+	l.dropDeltaOutsideInbox(len(kept))
+	assert.Equal(t, []linkedingo.Conversation{b}, l.deltaOutsideInbox)
+	l.dropDeltaOutsideInbox(5)
+	assert.Empty(t, l.deltaOutsideInbox)
+}

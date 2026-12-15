@@ -392,5 +392,14 @@ func (l *LinkedInClient) getConversationsBySyncToken(ctx context.Context) ([]lin
 	for _, item := range convs.Metadata.DeletedURNs {
 		l.deleteURN(ctx, item.Conversation.EntityURN)
 	}
+	// CommSync: keep each changed conversation outside the inbox for the
+	// catch-up, which reads it in any folder. Each caller of the delta
+	// moves the sync token, so the catch-up cannot rely on its own call.
+	for _, conv := range convs.Elements {
+		if !slices.Contains(conv.Categories, "INBOX") && !slices.Contains(conv.Categories, "SPAM") &&
+			len(l.deltaOutsideInbox) < maxDeltaOutsideInbox {
+			l.deltaOutsideInbox = append(l.deltaOutsideInbox, conv)
+		}
+	}
 	return convs.Elements, nil
 }

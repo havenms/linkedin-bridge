@@ -48,7 +48,9 @@ package connector
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -354,6 +356,8 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 		}
 		log.Warn().Err(err).Msg("The sync token delta failed; the catch-up reads the lists anyway")
 	}
+	kept := l.keptDeltaOutsideInbox()
+	convs = append(convs, kept...)
 
 	l.catchUpRunLock.Lock()
 	defer l.catchUpRunLock.Unlock()
@@ -383,6 +387,10 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	}
 	for range catchUpMaxPassesInARow {
 		res, err := pass.run(ctx, &state, convs)
+		if err == nil {
+			l.dropDeltaOutsideInbox(len(kept))
+			kept = nil
+		}
 		convs = nil
 		if res.Missed > 0 {
 			l.incoming.addMissed(res.Missed, clock.Now())
@@ -413,30 +421,83 @@ func (l *LinkedInClient) catchUp(ctx context.Context, reason string) error {
 	return nil
 }
 
+// maxDeltaOutsideInbox bounds the conversations that wait for a pass.
+const maxDeltaOutsideInbox = 1000
+
+// keptDeltaOutsideInbox copies the changed conversations outside the inbox
+// that a delta of the sync token showed since the last full pass.
+func (l *LinkedInClient) keptDeltaOutsideInbox() []linkedingo.Conversation {
+	l.catchUpLock.Lock()
+	defer l.catchUpLock.Unlock()
+	return slices.Clone(l.deltaOutsideInbox)
+}
+
+// dropDeltaOutsideInbox drops the first n kept conversations after a full
+// pass read them. A delta can add more in the meantime.
+func (l *LinkedInClient) dropDeltaOutsideInbox(n int) {
+	l.catchUpLock.Lock()
+	defer l.catchUpLock.Unlock()
+	l.deltaOutsideInbox = slices.Delete(l.deltaOutsideInbox, 0, min(n, len(l.deltaOutsideInbox)))
+}
+
 // syncedBefore is true when the bridge synced this login before: a login
 // from before the watermark existed.
 func (l *LinkedInClient) syncedBefore() bool {
 	return !l.userLogin.Metadata.(*UserLoginMetadata).ConversationsSyncedUpTo.IsZero()
 }
 
+// catchUpBox holds the catch-up state in the login metadata. Its lock
+// guards every read and write of the state, also the JSON that a
+// login.Save on any goroutine writes. NewClient sets the box once, before
+// a goroutine of the login runs, so the field itself never changes later.
+type catchUpBox struct {
+	mu    sync.Mutex
+	state catchUpState
+}
+
+func (b *catchUpBox) MarshalJSON() ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return json.Marshal(b.state)
+}
+
+func (b *catchUpBox) UnmarshalJSON(data []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return json.Unmarshal(data, &b.state)
+}
+
+func (b *catchUpBox) load() catchUpState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state.clone()
+}
+
+func (b *catchUpBox) store(state catchUpState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.state = state.clone()
+}
+
 // loadCatchUpState copies the catch-up state out of the login metadata.
 func (l *LinkedInClient) loadCatchUpState() catchUpState {
-	l.catchUpStateLock.Lock()
-	defer l.catchUpStateLock.Unlock()
-	meta := l.userLogin.Metadata.(*UserLoginMetadata)
-	if meta.CatchUp == nil {
-		return catchUpState{}
-	}
-	return meta.CatchUp.clone()
+	return l.catchUpBox().load()
 }
 
 // saveCatchUpState writes the catch-up state to the login metadata.
 func (l *LinkedInClient) saveCatchUpState(ctx context.Context, state catchUpState) error {
-	l.catchUpStateLock.Lock()
-	meta := l.userLogin.Metadata.(*UserLoginMetadata)
-	meta.CatchUp = &state
-	l.catchUpStateLock.Unlock()
+	l.catchUpBox().store(state)
 	return l.userLogin.Save(ctx)
+}
+
+// catchUpBox returns the box of the login. NewClient sets it; a box made
+// here serves a client that a test built by hand.
+func (l *LinkedInClient) catchUpBox() *catchUpBox {
+	meta := l.userLogin.Metadata.(*UserLoginMetadata)
+	if meta.CatchUp == nil {
+		meta.CatchUp = &catchUpBox{}
+	}
+	return meta.CatchUp
 }
 
 // linkedInCatchUp is the catch-up seam over LinkedIn and the bridge.
