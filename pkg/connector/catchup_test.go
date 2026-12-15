@@ -295,6 +295,24 @@ func TestIncomingHealthCountsOnlyWhatTheStreamHadToDeliver(t *testing.T) {
 	assert.NotNil(t, h.info(), "the count stays after the stream goes down")
 }
 
+func TestDisconnectMarksTheStreamDown(t *testing.T) {
+	firstUp := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	var l LinkedInClient
+	l.catchUps.start(context.Background(), time.Hour, time.Hour, func(context.Context, string) error { return nil })
+	l.incoming.streamUp(firstUp)
+
+	l.stopIncomingSafetyNet()
+	assert.True(t, l.catchUps.stopped)
+
+	// The next connection is up 30 minutes later. A message from the gap
+	// between the two connections is not a miss of the stream.
+	secondUp := firstUp.Add(30 * time.Minute)
+	l.incoming.streamUp(secondUp)
+	now := secondUp.Add(10 * time.Minute)
+	assert.False(t, l.incoming.missedByStreamAt(firstUp.Add(10*time.Minute), now))
+	assert.True(t, l.incoming.missedByStreamAt(secondUp.Add(time.Minute), now))
+}
+
 func TestNewestPortalsKeepsTheNewest(t *testing.T) {
 	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
 	type item struct {

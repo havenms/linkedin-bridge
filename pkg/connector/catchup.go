@@ -203,6 +203,14 @@ func (c *catchUpLoop) stop() {
 	}
 }
 
+// stopIncomingSafetyNet ends the catch-up loop, and then marks the stream
+// down. A stream-up time that outlived a disconnect would count a message
+// from the gap between two connections as missed by the stream.
+func (l *LinkedInClient) stopIncomingSafetyNet() {
+	l.catchUps.stop()
+	l.incoming.streamDown()
+}
+
 // incomingHealth is what the safety net knows about the stream.
 type incomingHealth struct {
 	mu             sync.Mutex

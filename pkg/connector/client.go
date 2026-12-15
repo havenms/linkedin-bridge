@@ -200,8 +200,8 @@ func (l *LinkedInClient) Connect(ctx context.Context) {
 }
 
 func (l *LinkedInClient) Disconnect() {
-	// CommSync: stop the catch-up loop first, so it starts no request.
-	l.catchUps.stop()
+	// CommSync: stop the safety net first, so it starts no request.
+	l.stopIncomingSafetyNet()
 	l.client.RealtimeDisconnect()
 }
 
