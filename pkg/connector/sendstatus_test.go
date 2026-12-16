@@ -45,17 +45,23 @@ func TestForceMessageStatusEvents(t *testing.T) {
 	assert.False(t, forceMessageStatusEvents(nil))
 }
 
-func TestForceNoLogoutCleanup(t *testing.T) {
+func TestForceKeepOnBadCredentials(t *testing.T) {
 	on := &bridgeconfig.BridgeConfig{}
 	on.CleanupOnLogout.Enabled = true
-	assert.True(t, forceNoLogoutCleanup(on))
-	assert.False(t, on.CleanupOnLogout.Enabled)
+	on.CleanupOnLogout.Manual.Private = bridgeconfig.CleanupActionDelete
+	on.CleanupOnLogout.BadCredentials.Private = bridgeconfig.CleanupActionDelete
+	on.CleanupOnLogout.BadCredentials.SharedHasUsers = bridgeconfig.CleanupActionKick
+	assert.True(t, forceKeepOnBadCredentials(on))
+	assert.True(t, on.CleanupOnLogout.Enabled)
+	assert.Equal(t, bridgeconfig.CleanupActionDelete, on.CleanupOnLogout.Manual.Private)
+	assert.Equal(t, bridgeconfig.CleanupActionNothing, on.CleanupOnLogout.BadCredentials.Private)
+	assert.Equal(t, bridgeconfig.CleanupActionNothing, on.CleanupOnLogout.BadCredentials.SharedHasUsers)
 
-	off := &bridgeconfig.BridgeConfig{}
-	assert.False(t, forceNoLogoutCleanup(off))
-	assert.False(t, off.CleanupOnLogout.Enabled)
+	kept := &bridgeconfig.BridgeConfig{}
+	kept.CleanupOnLogout.BadCredentials.Private = bridgeconfig.CleanupActionNothing
+	assert.False(t, forceKeepOnBadCredentials(kept))
 
-	assert.False(t, forceNoLogoutCleanup(nil))
+	assert.False(t, forceKeepOnBadCredentials(nil))
 }
 
 type fakeMessageStore struct {

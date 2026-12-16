@@ -47,10 +47,10 @@ func (l *LinkedInConnector) Init(bridge *bridgev2.Bridge) {
 	if mx, ok := bridge.Matrix.(*matrix.Connector); ok && forceMessageStatusEvents(mx.Config) {
 		bridge.Log.Warn().Msg("matrix.message_status_events was false; the bridge sets it to true, because CommSync reads the status of every send")
 	}
-	// The send check reads the message table after a sign-out, so a logout
-	// must keep the portals and their messages (sendstatus.go).
-	if forceNoLogoutCleanup(bridge.Config) {
-		bridge.Log.Warn().Msg("bridge.cleanup_on_logout.enabled was true; the bridge sets it to false, because CommSync reads the message table after a sign-out")
+	// The send check reads the message table after a session loss, so that
+	// logout must keep the portals and their messages (sendstatus.go).
+	if forceKeepOnBadCredentials(bridge.Config) {
+		bridge.Log.Warn().Msg("bridge.cleanup_on_logout.bad_credentials had an action; the bridge sets it to nothing, because CommSync reads the message table after a session loss")
 	}
 }
 

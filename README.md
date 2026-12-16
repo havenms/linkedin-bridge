@@ -103,11 +103,14 @@ code stays under the AGPL-3.0 license of the upstream project.
    - CommSync calls the route for a send that has no status event after
      60 s. A status event can go missing, because bridgev2 keeps it in
      memory until it goes out, and a restart loses it.
-   - The bridge sets `bridge.cleanup_on_logout.enabled` to false when it
-     starts, and logs a warning when the config had it on. A logout cleanup
-     can delete the portals of the login and their message rows. CommSync
-     calls the route right after a sign-out, so with a cleanup the route
-     would always answer `{"delivered": false}`.
+   - The bridge sets every `bridge.cleanup_on_logout.bad_credentials`
+     action to `nothing` when it starts, and logs a warning when the config
+     had another action. A cleanup can delete the portals of the login and
+     their message rows. CommSync calls the route right after a session
+     loss (bad credentials), so with a cleanup there the route would always
+     answer `{"delivered": false}`. A manual logout keeps the cleanup of
+     the config: CommSync logs a login out only when a person removes the
+     line, and then purges the rest of the login.
 
 6. **Your own messages in a read-only conversation.** Upstream (#162) sets
    the send level of a conversation with replies disabled to 75, and gives
